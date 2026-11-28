@@ -122,33 +122,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [importingExcel, setImportingExcel] = useState<
     'products' | 'customers' | 'suppliers' | 'expenses' | null
   >(null);
-  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
 
   useEffect(() => {
     return subscribeThermalPrinterState(setBtState);
   }, []);
-
-  useEffect(() => {
-    const handler = (e: any) => {
-      e.preventDefault();
-      setDeferredPrompt(e);
-    };
-    window.addEventListener('beforeinstallprompt', handler);
-    return () => window.removeEventListener('beforeinstallprompt', handler);
-  }, []);
-
-  const handleInstallApp = async () => {
-    if (deferredPrompt) {
-      deferredPrompt.prompt();
-      const choice = await deferredPrompt.userChoice;
-      if (choice.outcome === 'accepted') {
-        setDeferredPrompt(null);
-        onNotice('App ကို Home Screen တွင် Install လုပ်ပြီးပါပြီ။', 'success');
-      }
-    } else {
-      onNotice('Browser menu (3 dots) မှ "Add to Home Screen" သို့မဟုတ် "Install App" ကို နှိပ်၍ Install လုပ်နိုင်ပါသည်။', 'info');
-    }
-  };
 
   const updateCfg = (patch: Partial<ReceiptSettings>) => {
     const next = saveReceiptSettings(patch, session);
@@ -944,12 +921,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
   const subTitles: Record<SettingsSubpage, string> = {
-    menu: '⚙️ Setting',
-    print_settings: '🖨️ Print Settings',
-    currency: '💱 Currency',
-    database: '💾 Database & Excel Export / Import',
-    cloud_sync: '🔄 Data Sync',
-    server: '🔐 Security',
+    menu: '⚙️ ဆက်တင်များ',
+    print_settings: '🖨️ ပရင့်တာ ဆက်တင်များ',
+    currency: '💱 ငွေကြေး',
+    database: '💾 ဒေတာနှင့် Excel ထုတ် / သွင်း',
+    cloud_sync: '🔄 Cloud ဒေတာချိတ်ဆက်မှု',
+    server: '🔐 လုံခြုံရေး',
   };
 
   const menuItems: Array<{
@@ -964,14 +941,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       key: 'print_settings',
       icon: '🖨️',
       bg: 'bg-blue-50 text-blue-700',
-      title: 'Print Settings',
-      desc: `${receiptCfg.paperWidth} • Add Printer, Print Design & Label Text`,
+      title: 'ပရင့်တာ ဆက်တင်များ',
+      desc: `${receiptCfg.paperWidth} • ပရင့်တာချိတ်ဆက်ခြင်းနှင့် ဘောင်ချာဒီဇိုင်း`,
     },
     {
       key: 'currency',
       icon: '💱',
       bg: 'bg-emerald-50 text-emerald-700',
-      title: 'Currency',
+      title: 'ငွေကြေး',
       desc: `လက်ရှိငွေကြေး: ${getCurrencySymbol()} (စိတ်ကြိုက်ပြောင်းလဲနိုင်သည်)`,
       hideForCashier: true,
     },
@@ -979,22 +956,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       key: 'database',
       icon: '💾',
       bg: 'bg-amber-50 text-amber-700',
-      title: 'Database',
-      desc: 'Excel / CSV Export, Import & Backup / Restore',
+      title: 'ဒေတာစီမံခန့်ခွဲမှု',
+      desc: 'Excel / CSV ထုတ်ခြင်း၊ သွင်းခြင်းနှင့် Backup',
       hideForCashier: true,
     },
     {
       key: 'cloud_sync',
       icon: '🔄',
       bg: 'bg-purple-50 text-purple-700',
-      title: 'Data Sync',
+      title: 'ဒေတာချိတ်ဆက်မှု (Sync)',
       desc: pendingCount > 0 ? `Sync မလုပ်ရသေးသော Data: ${pendingCount}` : 'Cloud နှင့် Data ချိတ်ဆက်ရန်',
     },
     {
       key: 'server',
       icon: '🔐',
       bg: 'bg-slate-100 text-slate-700',
-      title: 'Security',
+      title: 'လုံခြုံရေး',
       desc: 'စကားဝှက် (Password) ပြောင်းလဲရန်',
     },
   ];
@@ -1015,11 +992,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     print_brightness: 'Print Brightness',
   };
 
+  const effectiveSubpage: SettingsSubpage = subpage === 'menu' ? 'print_settings' : subpage;
+  const visibleMenuItems = menuItems.filter((m) => !(isCashier && m.hideForCashier));
+
   const headerTitle =
-    subpage === 'print_settings' ? printSectionTitles[printSection] : subTitles[subpage];
+    effectiveSubpage === 'print_settings'
+      ? printSectionTitles[printSection]
+      : subTitles[effectiveSubpage];
 
   const handleHeaderBack = () => {
-    if (subpage === 'print_settings' && printSection !== 'list') {
+    if (effectiveSubpage === 'print_settings' && printSection !== 'list') {
       setPrintSection('list');
       return;
     }
@@ -1028,142 +1010,179 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   return (
-    <div
-      className={
-        subpage === 'print_settings' &&
-        (printSection === 'choose_template' ||
-          printSection === 'header_design' ||
-          printSection === 'footer_design' ||
-          printSection === 'label_text')
-          ? 'max-w-5xl mx-auto'
-          : 'max-w-2xl mx-auto'
-      }
-    >
-      <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
-          <div className="flex items-center gap-2.5">
-            {subpage !== 'menu' && (
-              <button
-                type="button"
-                onClick={handleHeaderBack}
-                className="w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 font-bold text-slate-700 flex items-center justify-center"
-              >
-                ←
-              </button>
-            )}
-            <h2 className="font-bold text-base sm:text-lg text-slate-900">{headerTitle}</h2>
-          </div>
-          {subpage === 'print_settings' && printSection !== 'list' ? (
-            <span
-              className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
-                btState.connected
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                  : 'bg-slate-100 text-slate-500 border-slate-200'
-              }`}
-            >
-              {btState.connected ? `● ${btState.deviceName || 'Printer'}` : receiptCfg.paperWidth}
+    <div className="max-w-6xl mx-auto">
+      <div className="md:grid md:grid-cols-12 md:gap-5 md:items-start">
+        {/* Left Navigation Sidebar (Mobile: full-screen menu when subpage==='menu', Tablet/Desktop: persistent rail) */}
+        <aside
+          className={`${
+            subpage === 'menu' ? 'block' : 'hidden md:block'
+          } md:col-span-4 lg:col-span-3 md:sticky md:top-20 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden`}
+        >
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
+            <h2 className="font-bold text-base sm:text-lg text-slate-900">⚙️ ဆက်တင်များ</h2>
+            <span className="hidden md:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+              {receiptCfg.paperWidth}
             </span>
-          ) : (
-            subpage !== 'menu' && <span className="text-xs font-semibold text-slate-500">Settings</span>
-          )}
-        </div>
+          </div>
 
-        <div className="p-4 sm:p-6">
-          {subpage === 'menu' && (
-            <div className="space-y-2.5">
-              <button
-                type="button"
-                onClick={handleInstallApp}
-                className="w-full p-4 rounded-2xl border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100/70 flex items-center justify-between gap-3 text-left transition mb-2"
-              >
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <div className="w-11 h-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-xl shrink-0">
-                    📱
-                  </div>
-                  <div className="min-w-0">
-                    <div className="font-bold text-sm sm:text-base text-indigo-950">Install App (PWA)</div>
-                    <div className="text-xs text-indigo-700 truncate">ဖုန်း သို့မဟုတ် ကွန်ပျူတာတွင် App အဖြစ် Install လုပ်ရန်</div>
-                  </div>
-                </div>
-                <span className="text-indigo-600 font-bold text-xs px-3 py-1.5 rounded-lg bg-white shadow-2xs shrink-0">
-                  Install
-                </span>
-              </button>
-
-              {menuItems
-                .filter((m) => !(isCashier && m.hideForCashier))
-                .map((it) => (
-                  <button
-                    key={it.key}
-                    type="button"
-                    onClick={() => setSubpage(it.key)}
-                    className="w-full p-4 rounded-2xl border border-slate-200 bg-white hover:border-indigo-300 hover:bg-indigo-50/30 flex items-center justify-between gap-3 text-left transition"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div
-                        className={`w-11 h-11 rounded-xl ${it.bg} flex items-center justify-center text-xl shrink-0`}
-                      >
-                        {it.icon}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-bold text-sm sm:text-base text-slate-900">{it.title}</div>
-                        <div className="text-xs text-slate-500 truncate">{it.desc}</div>
-                      </div>
+          <div className="p-3 sm:p-4 space-y-2">
+            {visibleMenuItems.map((it) => {
+              const isActiveDesktop = effectiveSubpage === it.key;
+              return (
+                <button
+                  key={it.key}
+                  type="button"
+                  onClick={() => {
+                    setSubpage(it.key);
+                    if (it.key === 'print_settings') {
+                      setPrintSection('list');
+                    }
+                  }}
+                  className={`w-full p-3.5 md:p-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition ${
+                    isActiveDesktop
+                      ? 'md:border-indigo-500 md:bg-indigo-50/80 md:shadow-2xs border-slate-200 bg-white hover:border-indigo-300'
+                      : 'border-slate-200 bg-white hover:border-indigo-300 hover:bg-indigo-50/30'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`w-10 h-10 rounded-xl ${it.bg} flex items-center justify-center text-lg shrink-0`}
+                    >
+                      {it.icon}
                     </div>
-                    <span className="text-slate-400 text-lg font-bold shrink-0">›</span>
-                  </button>
-                ))}
-            </div>
-          )}
-
-          {!isCashier && subpage === 'currency' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const saved = setCurrencySymbol(currencyInput);
-                setCurrencyInput(saved);
-                setSubpage('menu');
-                onNotice(`Currency ကို "${saved}" သို့ သိမ်းဆည်းပြီးပါပြီ။`, 'success');
-              }}
-              className="space-y-4"
-            >
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                  ငွေကြေးအမှတ်အသား (Currency — စိတ်ကြိုက်ရေးနိုင်သည်)
-                </label>
-                <input
-                  type="text"
-                  value={currencyInput}
-                  onChange={(e) => setCurrencyInput(e.target.value)}
-                  placeholder="ငွေကြေးသင်္ကေတ"
-                  className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-base font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {CURRENCY_PRESETS.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => setCurrencyInput(p)}
-                    className="px-3 py-1.5 rounded-full text-xs font-bold border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 text-slate-700"
+                    <div className="min-w-0">
+                      <div
+                        className={`font-bold text-sm truncate ${
+                          isActiveDesktop ? 'md:text-indigo-900 text-slate-900' : 'text-slate-900'
+                        }`}
+                      >
+                        {it.title}
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">{it.desc}</div>
+                    </div>
+                  </div>
+                  <span
+                    className={`text-lg font-bold shrink-0 ${
+                      isActiveDesktop ? 'md:text-indigo-600 text-slate-400' : 'text-slate-400'
+                    }`}
                   >
-                    {p}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="submit"
-                className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm"
-              >
-                Save
-              </button>
-            </form>
-          )}
+                    ›
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
-          {subpage === 'print_settings' && (
-            <div className="space-y-4">
-              {printSection === 'list' && (
-                <div className="space-y-2.5 bg-[#F5F2FB] -m-4 sm:-m-6 p-4 sm:p-5">
+          <div className="hidden md:block px-4 py-3 border-t border-slate-100 bg-slate-50/70">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-slate-500">Thermal Printer</span>
+              <span
+                className={`font-bold truncate ${
+                  btState.connected ? 'text-emerald-700' : 'text-slate-500'
+                }`}
+              >
+                {btState.connected ? `● ${btState.deviceName || 'Connected'}` : '○ Not connected'}
+              </span>
+            </div>
+          </div>
+        </aside>
+
+        {/* Right Detail Panel (Mobile: shown when subpage!=='menu', Tablet/Desktop: always visible) */}
+        <section
+          className={`${
+            subpage === 'menu' ? 'hidden md:block' : 'block'
+          } md:col-span-8 lg:col-span-9 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden`}
+        >
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {subpage !== 'menu' && (
+                <button
+                  type="button"
+                  onClick={handleHeaderBack}
+                  className={`${
+                    effectiveSubpage === 'print_settings' && printSection !== 'list' ? 'flex' : 'flex md:hidden'
+                  } w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 font-bold text-slate-700 items-center justify-center shrink-0`}
+                >
+                  ←
+                </button>
+              )}
+              {subpage === 'menu' && effectiveSubpage === 'print_settings' && printSection !== 'list' && (
+                <button
+                  type="button"
+                  onClick={() => setPrintSection('list')}
+                  className="hidden md:flex w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 font-bold text-slate-700 items-center justify-center shrink-0"
+                >
+                  ←
+                </button>
+              )}
+              <h2 className="font-bold text-base sm:text-lg text-slate-900 truncate">{headerTitle}</h2>
+            </div>
+            {effectiveSubpage === 'print_settings' ? (
+              <span
+                className={`text-[11px] font-bold px-2.5 py-1 rounded-full border shrink-0 ${
+                  btState.connected
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-slate-100 text-slate-500 border-slate-200'
+                }`}
+              >
+                {btState.connected ? `● ${btState.deviceName || 'Printer'}` : receiptCfg.paperWidth}
+              </span>
+            ) : (
+              <span className="text-xs font-semibold text-slate-500 shrink-0">ဆက်တင်များ</span>
+            )}
+          </div>
+
+          <div className="p-4 sm:p-6">
+            {!isCashier && effectiveSubpage === 'currency' && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const saved = setCurrencySymbol(currencyInput);
+                  setCurrencyInput(saved);
+                  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                    setSubpage('menu');
+                  }
+                  onNotice(`Currency ကို "${saved}" သို့ သိမ်းဆည်းပြီးပါပြီ။`, 'success');
+                }}
+                className="space-y-4 max-w-xl"
+              >
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                    ငွေကြေးအမှတ်အသား (Currency — စိတ်ကြိုက်ရေးနိုင်သည်)
+                  </label>
+                  <input
+                    type="text"
+                    value={currencyInput}
+                    onChange={(e) => setCurrencyInput(e.target.value)}
+                    placeholder="ငွေကြေးသင်္ကေတ"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-300 bg-white text-base font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {CURRENCY_PRESETS.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setCurrencyInput(p)}
+                      className="px-3 py-1.5 rounded-full text-xs font-bold border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 text-slate-700"
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="submit"
+                  className="w-full sm:w-auto sm:min-w-[180px] py-3 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm"
+                >
+                  Save
+                </button>
+              </form>
+            )}
+
+            {effectiveSubpage === 'print_settings' && (
+              <div className="space-y-4">
+                {printSection === 'list' && (
+                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5 sm:gap-3 bg-[#F5F2FB] -m-4 sm:-m-6 p-4 sm:p-6">
                   {(
                     [
                       {
@@ -1293,7 +1312,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   ))}
 
                   {/* Auto Cutter Row with Toggle */}
-                  <div className="w-full px-4 py-3.5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs flex items-center justify-between gap-3">
+                  <div className="xl:col-span-2 w-full px-4 py-3.5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3.5 min-w-0">
                       <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
                         <Scissors className="w-5 h-5" />
@@ -1464,7 +1483,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <div className="space-y-4 text-xs">
                   <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-3">
                     <div className="font-bold text-sm text-slate-900">Printer Mode (ထုတ်မည့်ပုံစံ)</div>
-                    <div className="grid grid-cols-1 gap-2.5">
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5">
                       {(
                         [
                           ['image', '🖼️ Graphic / Image (Print Mode 1)', 'မြန်မာစာ အမှန် + Logo + Custom Font (BLE Thermal)'],
@@ -1890,8 +1909,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
 
               {printSection === 'font_size' && (
-                <div className="-m-4 sm:-m-6 overflow-hidden">
-                  <div className="bg-[#F5F2FB] p-5 sm:p-7 flex justify-center">
+                <div className="-m-4 sm:-m-6 overflow-hidden lg:grid lg:grid-cols-12">
+                  <div className="lg:col-span-5 lg:order-2 bg-[#F5F2FB] p-5 sm:p-7 flex items-center justify-center">
                     <div className="receipt-paper-surface w-full max-w-[270px] bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-3 text-slate-900">
                       <div className="text-center text-[11px] font-mono tracking-wider text-slate-400">
                         --- RECEIPT PREVIEW ---
@@ -1912,7 +1931,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-5 sm:p-6 bg-white space-y-5">
+                  <div className="lg:col-span-7 lg:order-1 p-5 sm:p-6 bg-white space-y-5 flex flex-col justify-center">
                     <div className="space-y-1.5">
                       <h3 className="font-bold text-base text-slate-900">Receipt Font Size</h3>
                       <p className="text-xs text-slate-500 leading-relaxed">
@@ -1951,8 +1970,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
 
               {printSection === 'paper_spacing' && (
-                <div className="-m-4 sm:-m-6 overflow-hidden">
-                  <div className="bg-[#F5F2FB] p-5 sm:p-7 flex justify-center">
+                <div className="-m-4 sm:-m-6 overflow-hidden lg:grid lg:grid-cols-12">
+                  <div className="lg:col-span-5 lg:order-2 bg-[#F5F2FB] p-5 sm:p-7 flex items-center justify-center">
                     <div className="receipt-paper-surface w-full max-w-[270px] bg-white rounded-2xl border border-slate-200 shadow-sm text-slate-900 overflow-hidden">
                       <div
                         className="border-2 border-dashed border-indigo-200 m-1 rounded-xl space-y-2 text-xs tabular-nums transition-all"
@@ -1973,7 +1992,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-5 sm:p-6 bg-white space-y-5">
+                  <div className="lg:col-span-7 lg:order-1 p-5 sm:p-6 bg-white space-y-5 flex flex-col justify-center">
                     <div className="space-y-1.5">
                       <h3 className="font-bold text-base text-slate-900">Paper Margin &amp; Spacing</h3>
                       <p className="text-xs text-slate-500 leading-relaxed">
@@ -2012,8 +2031,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
 
               {printSection === 'bottom_feed' && (
-                <div className="-m-4 sm:-m-6 overflow-hidden">
-                  <div className="bg-[#F5F2FB] p-5 sm:p-7 flex justify-center">
+                <div className="-m-4 sm:-m-6 overflow-hidden lg:grid lg:grid-cols-12">
+                  <div className="lg:col-span-5 lg:order-2 bg-[#F5F2FB] p-5 sm:p-7 flex items-center justify-center">
                     <div className="receipt-paper-surface w-full max-w-[270px] bg-white rounded-2xl border border-slate-200 shadow-sm p-4 text-slate-900">
                       <div className="text-center text-[10px] font-mono text-slate-400 mb-2">
                         --- RECEIPT END ---
@@ -2031,7 +2050,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-5 sm:p-6 bg-white space-y-5">
+                  <div className="lg:col-span-7 lg:order-1 p-5 sm:p-6 bg-white space-y-5 flex flex-col justify-center">
                     <div className="space-y-1.5">
                       <h3 className="font-bold text-base text-slate-900">Bottom Paper Feed</h3>
                       <p className="text-xs text-slate-500 leading-relaxed">
@@ -2070,8 +2089,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
 
               {printSection === 'line_spacing' && (
-                <div className="-m-4 sm:-m-6 overflow-hidden">
-                  <div className="bg-[#F5F2FB] p-5 sm:p-7 flex justify-center">
+                <div className="-m-4 sm:-m-6 overflow-hidden lg:grid lg:grid-cols-12">
+                  <div className="lg:col-span-5 lg:order-2 bg-[#F5F2FB] p-5 sm:p-7 flex items-center justify-center">
                     <div className="receipt-paper-surface w-full max-w-[270px] bg-white rounded-2xl border border-slate-200 shadow-sm p-4 text-slate-900">
                       <div className="text-center text-[10px] font-mono text-slate-400 mb-2">
                         --- RECEIPT PREVIEW ---
@@ -2096,7 +2115,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-5 sm:p-6 bg-white space-y-5">
+                  <div className="lg:col-span-7 lg:order-1 p-5 sm:p-6 bg-white space-y-5 flex flex-col justify-center">
                     <div className="space-y-1.5">
                       <h3 className="font-bold text-base text-slate-900">Receipt Line Spacing</h3>
                       <p className="text-xs text-slate-500 leading-relaxed">
@@ -2135,8 +2154,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
 
               {printSection === 'print_brightness' && (
-                <div className="-m-4 sm:-m-6 overflow-hidden">
-                  <div className="bg-[#F5F2FB] p-5 sm:p-7 flex justify-center">
+                <div className="-m-4 sm:-m-6 overflow-hidden lg:grid lg:grid-cols-12">
+                  <div className="lg:col-span-5 lg:order-2 bg-[#F5F2FB] p-5 sm:p-7 flex items-center justify-center">
                     <div className="receipt-paper-surface w-full max-w-[270px] bg-white rounded-2xl border border-slate-200 shadow-sm px-5 py-7 text-center space-y-3">
                       <div
                         className="font-bold tracking-wide text-sm uppercase transition-opacity"
@@ -2161,7 +2180,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-5 sm:p-6 bg-white space-y-5">
+                  <div className="lg:col-span-7 lg:order-1 p-5 sm:p-6 bg-white space-y-5 flex flex-col justify-center">
                     <div className="space-y-1.5">
                       <h3 className="font-bold text-base text-slate-900">Print Brightness / Density</h3>
                       <p className="text-xs text-slate-500 leading-relaxed">
@@ -2200,41 +2219,71 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
 
               {printSection === 'print_receipt' && (
-                <div className="space-y-4 text-xs">
-                  <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-3">
-                    <div className="font-bold text-sm text-slate-900">Display Options (ပြသမည့်အချက်များ)</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={receiptCfg.showDiscount}
-                          onChange={(e) => updateCfg({ showDiscount: e.target.checked })}
-                          className="rounded accent-indigo-600"
-                        />
-                        <span>Discount ပြ</span>
-                      </label>
-                      <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={receiptCfg.showFee}
-                          onChange={(e) => updateCfg({ showFee: e.target.checked })}
-                          className="rounded accent-indigo-600"
-                        />
-                        <span>Fee ပြ</span>
-                      </label>
-                      <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={receiptCfg.showReceiptNo}
-                          onChange={(e) => updateCfg({ showReceiptNo: e.target.checked })}
-                          className="rounded accent-indigo-600"
-                        />
-                        <span>Receipt No ပြ</span>
-                      </label>
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start text-xs">
+                  <div className="lg:col-span-7 space-y-4">
+                    <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-3">
+                      <div className="font-bold text-sm text-slate-900">Display Options (ပြသမည့်အချက်များ)</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={receiptCfg.showDiscount}
+                            onChange={(e) => updateCfg({ showDiscount: e.target.checked })}
+                            className="rounded accent-indigo-600"
+                          />
+                          <span>Discount ပြ</span>
+                        </label>
+                        <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={receiptCfg.showFee}
+                            onChange={(e) => updateCfg({ showFee: e.target.checked })}
+                            className="rounded accent-indigo-600"
+                          />
+                          <span>Fee ပြ</span>
+                        </label>
+                        <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={receiptCfg.showReceiptNo}
+                            onChange={(e) => updateCfg({ showReceiptNo: e.target.checked })}
+                            className="rounded accent-indigo-600"
+                          />
+                          <span>Receipt No ပြ</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          printReceiptSmart(sampleOrder, {
+                            session,
+                            onNotice: (m, err) => onNotice(m, err ? 'error' : 'success'),
+                          })
+                        }
+                        className="flex-1 py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm"
+                      >
+                        🖨️ Test Print
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          printReceiptSmart(sampleOrder, {
+                            forceBrowser: true,
+                            session,
+                            onNotice: (m, err) => onNotice(m, err ? 'error' : 'success'),
+                          })
+                        }
+                        className="py-3.5 px-4 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm"
+                      >
+                        🌐 Browser Print
+                      </button>
                     </div>
                   </div>
 
-                  <div className="rounded-2xl border border-rose-200/70 bg-gradient-to-b from-rose-50/80 via-purple-50/60 to-slate-100 p-4 sm:p-5 space-y-3">
+                  <div className="lg:col-span-5 lg:sticky lg:top-20 rounded-2xl border border-rose-200/70 bg-gradient-to-b from-rose-50/80 via-purple-50/60 to-slate-100 p-4 sm:p-5 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="font-bold text-xs sm:text-sm text-slate-800">👁️ Live Receipt Preview</div>
                       <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white text-indigo-700 border border-indigo-200">
@@ -2243,40 +2292,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                     <ReceiptPreviewCard order={sampleOrder} cfg={receiptCfg} showSampleBalance />
                   </div>
-
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        printReceiptSmart(sampleOrder, {
-                          session,
-                          onNotice: (m, err) => onNotice(m, err ? 'error' : 'success'),
-                        })
-                      }
-                      className="flex-1 py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm"
-                    >
-                      🖨️ Test Print
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        printReceiptSmart(sampleOrder, {
-                          forceBrowser: true,
-                          session,
-                          onNotice: (m, err) => onNotice(m, err ? 'error' : 'success'),
-                        })
-                      }
-                      className="py-3.5 px-4 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm"
-                    >
-                      🌐 Browser Print
-                    </button>
-                  </div>
                 </div>
               )}
             </div>
           )}
 
-          {!isCashier && subpage === 'database' && (
+          {!isCashier && effectiveSubpage === 'database' && (
             <div className="space-y-4">
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
                 <h4 className="font-bold text-sm text-slate-900">📊 Excel / CSV Export</h4>
@@ -2389,8 +2410,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
           )}
 
-          {subpage === 'cloud_sync' && (
-            <div className="space-y-4">
+          {effectiveSubpage === 'cloud_sync' && (
+            <div className="space-y-4 max-w-xl">
               <div className="p-4 rounded-2xl bg-purple-50/70 border border-purple-200 space-y-2 text-xs tabular-nums">
                 <div className="flex justify-between">
                   <span className="text-slate-600">Connection Status:</span>
@@ -2428,8 +2449,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
           )}
 
-          {subpage === 'server' && (
-            <div className="space-y-5">
+          {effectiveSubpage === 'server' && (
+            <div className="space-y-5 max-w-lg">
               <div className="space-y-3">
                 <h4 className="font-bold text-sm text-slate-900">စကားဝှက် ပြောင်းလဲရန် (Change Password)</h4>
                 <form onSubmit={handleChangePassword} className="space-y-2.5 text-xs">
@@ -2461,8 +2482,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
           )}
-        </div>
-      </section>
+          </div>
+        </section>
+      </div>
     </div>
   );
 };

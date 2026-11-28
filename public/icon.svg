@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="112" fill="#5836AE" />
+
+  <!-- Top POS Screen Card -->
+  <rect x="74" y="76" width="364" height="192" rx="34" fill="#FFFFFF" />
+  <rect x="138" y="138" width="106" height="20" rx="3" fill="#5836AE" />
+  <rect x="138" y="180" width="182" height="20" rx="3" fill="#5836AE" />
+  <rect x="342" y="126" width="53" height="85" rx="3" fill="#5836AE" />
+
+  <!-- Keypad Base Shadow / Bevel -->
+  <path d="M 60 302 L 452 302 L 470 420 Q 472 450 442 450 L 70 450 Q 40 450 42 420 Z" fill="#CEC4E6" />
+
+  <!-- Keypad Base Top Face -->
+  <path d="M 62 290 L 450 290 L 469 396 Q 471 416 450 416 L 62 416 Q 41 416 43 396 Z" fill="#ECE8F7" />
+
+  <!-- Keypad Buttons Row 1 -->
+  <rect x="123" y="323" width="42" height="21" rx="2" fill="#5836AE" />
+  <rect x="198" y="323" width="42" height="21" rx="2" fill="#5836AE" />
+  <rect x="273" y="323" width="42" height="21" rx="2" fill="#5836AE" />
+  <rect x="348" y="323" width="42" height="21" rx="2" fill="#5836AE" />
+
+  <!-- Keypad Buttons Row 2 -->
+  <rect x="123" y="361" width="42" height="21" rx="2" fill="#5836AE" />
+  <rect x="198" y="361" width="42" height="21" rx="2" fill="#5836AE" />
+  <rect x="273" y="361" width="42" height="21" rx="2" fill="#5836AE" />
+  <rect x="348" y="361" width="42" height="21" rx="2" fill="#5836AE" />
+</svg>

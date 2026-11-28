@@ -4,6 +4,7 @@ import {
   extractOrderItemsSafe,
   fmtMoney,
   formatDateTimeDisplay,
+  normalizePaymentLabel,
 } from '../lib/format';
 import type { ExpenseRecord, OrderRecord, PageKey, Product } from '../types';
 
@@ -240,7 +241,7 @@ export const ReportsPages: React.FC<ReportsPagesProps> = ({
 
     const payMap = new Map<string, number>();
     scopedSales.forEach((o) => {
-      const pm = String(o.voucher?.paymentMethod || 'CASH').trim();
+      const pm = normalizePaymentLabel(o.voucher?.paymentMethod || 'Cash') || 'Cash';
       payMap.set(pm, (payMap.get(pm) || 0) + (Number(o.voucher?.totalAmount) || 0));
     });
     const payRows = Array.from(payMap.entries()).sort((a, b) => b[1] - a[1]);
@@ -616,7 +617,9 @@ export const ReportsPages: React.FC<ReportsPagesProps> = ({
                       <div className="font-bold text-xs sm:text-sm text-slate-900 tabular-nums">
                         {fmtMoney(v.totalAmount)}
                       </div>
-                      <div className="text-[10px] text-slate-400">{v.paymentMethod || 'CASH'}</div>
+                      <div className="text-[10px] text-slate-400">
+                        {normalizePaymentLabel(v.paymentMethod || 'Cash') || 'Cash'}
+                      </div>
                     </div>
                   </button>
                 );

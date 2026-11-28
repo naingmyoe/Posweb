@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { PackageX } from 'lucide-react';
 import {
+  buildUniquePaymentOptions,
   extractOrderItemsSafe,
   fmtMoney,
   formatDateTimeDisplay,
   getCurrencySymbol,
   getProductUnitOptions,
+  normalizePaymentLabel,
 } from '../lib/format';
 import {
   getReceiptSettings,
@@ -93,8 +96,8 @@ export const PosPage: React.FC<PosPageProps> = ({
   );
   const [paymentMethod, setPaymentMethod] = useState<string>(
     editingOrder && Boolean(editingOrder.voucher?.isPurchase) === isPurchase
-      ? editingOrder.voucher?.paymentMethod || payments[0]?.name || 'CASH'
-      : payments[0]?.name || 'CASH'
+      ? normalizePaymentLabel(editingOrder.voucher?.paymentMethod || payments[0]?.name || 'Cash') || 'Cash'
+      : normalizePaymentLabel(payments[0]?.name || 'Cash') || 'Cash'
   );
   const [discount, setDiscount] = useState<string>(
     editingOrder && Boolean(editingOrder.voucher?.isPurchase) === isPurchase && editingOrder.voucher?.discount
@@ -142,6 +145,12 @@ export const PosPage: React.FC<PosPageProps> = ({
     Array<{ unitName: string; conversionFactor: number; purchasePrice: string; sellingPrice: string }>
   >([]);
   const [savingProductPrices, setSavingProductPrices] = useState(false);
+  const [stockAlertModal, setStockAlertModal] = useState<{
+    open: boolean;
+    productName: string;
+    unitName: string;
+    availableQty: number;
+  } | null>(null);
 
   useEffect(() => {
     onCartCountChange?.(cart.length);
@@ -156,11 +165,7 @@ export const PosPage: React.FC<PosPageProps> = ({
 
   const partyOptions = isPurchase ? suppliers : customers;
   const paymentOptions = useMemo(() => {
-    const names = payments.map((p) => p.name);
-    if (names.length === 0) return ['CASH', 'CREDIT'];
-    if (!names.some((n) => n.toUpperCase() === 'CASH')) names.unshift('CASH');
-    if (!names.some((n) => n.toUpperCase() === 'CREDIT')) names.push('CREDIT');
-    return Array.from(new Set(names));
+    return buildUniquePaymentOptions(payments.map((p) => p.name), true);
   }, [payments]);
 
   const groupNames = useMemo(() => {
@@ -203,7 +208,96 @@ export const PosPage: React.FC<PosPageProps> = ({
   const getCartQtyForProduct = (productId: number) =>
     cart.reduce((sum, c) => (String(c.productId) === String(productId) ? sum + (Number(c.quantity) || 0) : sum), 0);
 
-  const addUnitToCart = (product: Product, unitOpt: UnitOption) => {
+  const findProductForCartItem = (item: Pick<CartItem, 'productId' | 'productName'>): Product | undefined =>
+    products.find(
+      (p) =>
+        String(p.id) === String(item.productId) ||
+        String(p.name || '').trim().toLowerCase() === String(item.productName || '').trim().toLowerCase()
+    );
+
+  const getAvailableBaseStock = (product: Product): number => {
+    const currentQty = Number(product.quantity) || 0;
+    if (!isEditingCurrentMode || !editingOrder || isPurchase) return currentQty;
+    const prevSoldBase = (editingOrder.items || []).reduce((sum, it) => {
+      if (
+        String(it.productId) === String(product.id) ||
+        String(it.productName || '').trim().toLowerCase() === String(product.name || '').trim().toLowerCase()
+      ) {
+        return sum + (Number(it.quantity) || 0) * Math.max(1, Number(it.conversionFactor) || 1);
+      }
+      return sum;
+    }, 0);
+    return currentQty + prevSoldBase;
+  };
+
+  const getCartBaseUnitsForProduct = (product: Product, cartList: CartItem[] = cart): number =>
+    cartList.reduce((sum, c) => {
+      if (
+        String(c.productId) === String(product.id) ||
+        String(c.productName || '').trim().toLowerCase() === String(product.name || '').trim().toLowerCase()
+      ) {
+        return sum + (Number(c.quantity) || 0) * Math.max(1, Number(c.conversionFactor) || 1);
+      }
+      return sum;
+    }, 0);
+
+  const showOutOfStockDialog = (productName: string, unitName: string, availableQty: number) => {
+    setStockAlertModal({
+      open: true,
+      productName,
+      unitName: unitName || 'Pc',
+      availableQty: Math.max(0, availableQty),
+    });
+  };
+
+  const canSellAdditionalUnits = (
+    product: Product,
+    additionalBaseUnits: number,
+    cartList: CartItem[] = cart
+  ): boolean => {
+    if (isPurchase || product.trackStock === false) return true;
+    const available = getAvailableBaseStock(product);
+    if (available <= 0) {
+      showOutOfStockDialog(product.name, product.unit || 'Pc', 0);
+      return false;
+    }
+    const inCartBase = getCartBaseUnitsForProduct(product, cartList);
+    if (inCartBase + additionalBaseUnits > available) {
+      showOutOfStockDialog(product.name, product.unit || 'Pc', available);
+      return false;
+    }
+    return true;
+  };
+
+  const validateEntireCartStock = (): boolean => {
+    if (isPurchase) return true;
+    const requestedByProduct = new Map<string, { product: Product; requestedBase: number }>();
+    for (const row of cart) {
+      const prod = findProductForCartItem(row);
+      if (!prod || prod.trackStock === false) continue;
+      const key = String(prod.id);
+      const units = (Number(row.quantity) || 0) * Math.max(1, Number(row.conversionFactor) || 1);
+      const prev = requestedByProduct.get(key);
+      requestedByProduct.set(key, {
+        product: prod,
+        requestedBase: (prev?.requestedBase || 0) + units,
+      });
+    }
+    for (const { product, requestedBase } of requestedByProduct.values()) {
+      const available = getAvailableBaseStock(product);
+      if (available <= 0 || requestedBase > available) {
+        showOutOfStockDialog(product.name, product.unit || 'Pc', available);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const addUnitToCart = (product: Product, unitOpt: UnitOption): boolean => {
+    const neededBase = Math.max(1, Number(unitOpt.conversionFactor) || 1);
+    if (!canSellAdditionalUnits(product, neededBase)) {
+      return false;
+    }
     const price = isPurchase ? unitOpt.purchasePrice : unitOpt.sellingPrice;
     setCart((prev) => {
       const idx = prev.findIndex(
@@ -234,9 +328,14 @@ export const PosPage: React.FC<PosPageProps> = ({
         },
       ];
     });
+    return true;
   };
 
   const handleProductClick = (p: Product) => {
+    if (!isPurchase && p.trackStock !== false && getAvailableBaseStock(p) <= 0) {
+      showOutOfStockDialog(p.name, p.unit || 'Pc', 0);
+      return;
+    }
     const opts = getProductUnitOptions(p);
     if (opts.length > 1) {
       setUnitPickerProduct(p);
@@ -253,14 +352,26 @@ export const PosPage: React.FC<PosPageProps> = ({
       products.find((p) => p.name.trim().toLowerCase() === clean);
     if (found) {
       const opts = getProductUnitOptions(found);
-      addUnitToCart(found, opts[0]);
-      onNotice(`"${found.name}" ထည့်သွင်းပြီးပါပြီ`, 'success');
+      if (addUnitToCart(found, opts[0])) {
+        onNotice(`"${found.name}" ထည့်သွင်းပြီးပါပြီ`, 'success');
+      }
       return true;
     }
     return false;
   };
 
   const updateCartQty = (idx: number, delta: number) => {
+    const targetRow = cart[idx];
+    if (!targetRow) return;
+    if (delta > 0 && !isPurchase) {
+      const prod = findProductForCartItem(targetRow);
+      if (prod && prod.trackStock !== false) {
+        const deltaBase = delta * Math.max(1, Number(targetRow.conversionFactor) || 1);
+        if (!canSellAdditionalUnits(prod, deltaBase)) {
+          return;
+        }
+      }
+    }
     setCart((prev) =>
       prev
         .map((row, i) => {
@@ -389,6 +500,29 @@ export const PosPage: React.FC<PosPageProps> = ({
     const targetIdx = editingCartIdx;
     const targetProduct = editingCartProduct;
     const chosenUnit = editItemUnitName || cart[targetIdx]?.unitName || 'Pc';
+    const chosenOpt = editingCartUnitOptions.find((u) => u.unitName === chosenUnit);
+    const chosenFactor = Math.max(
+      1,
+      Number(chosenOpt ? chosenOpt.conversionFactor : cart[targetIdx]?.conversionFactor) || 1
+    );
+
+    if (!isPurchase && targetProduct && targetProduct.trackStock !== false) {
+      const available = getAvailableBaseStock(targetProduct);
+      const otherCartBase = cart.reduce((sum, row, i) => {
+        if (i === targetIdx) return sum;
+        if (
+          String(row.productId) === String(targetProduct.id) ||
+          String(row.productName || '').trim().toLowerCase() === String(targetProduct.name || '').trim().toLowerCase()
+        ) {
+          return sum + (Number(row.quantity) || 0) * Math.max(1, Number(row.conversionFactor) || 1);
+        }
+        return sum;
+      }, 0);
+      if (available <= 0 || otherCartBase + qty * chosenFactor > available) {
+        showOutOfStockDialog(targetProduct.name, targetProduct.unit || 'Pc', available);
+        return;
+      }
+    }
 
     setCart((prev) =>
       prev.map((row, i) => {
@@ -471,6 +605,9 @@ export const PosPage: React.FC<PosPageProps> = ({
     }
     if (cart.length === 0) {
       onNotice('Cart ထဲ ပစ္စည်းအနည်းဆုံး ၁ မျိုး ထည့်ပါ', 'warning');
+      return;
+    }
+    if (!validateEntireCartStock()) {
       return;
     }
     setCompletedOrder(null);
@@ -572,6 +709,10 @@ export const PosPage: React.FC<PosPageProps> = ({
     }
     if (cart.length === 0) {
       onNotice('Cart ထဲ ပစ္စည်းအနည်းဆုံး ၁ မျိုး ထည့်ပါ', 'warning');
+      return;
+    }
+    if (!validateEntireCartStock()) {
+      setCheckoutModalOpen(false);
       return;
     }
     setSaving(true);
@@ -825,9 +966,14 @@ export const PosPage: React.FC<PosPageProps> = ({
                         <div className="min-w-0">
                           <div className="font-bold text-xs sm:text-sm text-slate-900 truncate">{p.name}</div>
                           <div className="text-[11px] text-slate-500 tabular-nums">
-                            {isPurchase
-                              ? `လက်ကျန်: ${p.quantity} ${p.unit} • ဝယ်: ${Number(p.purchasePrice).toLocaleString()} • ရောင်း: ${Number(p.sellingPrice).toLocaleString()}`
-                              : `Stock: ${p.quantity} ${p.unit}`}
+                            {isPurchase ? (
+                              `လက်ကျန်: ${p.quantity} ${p.unit} • ဝယ်: ${Number(p.purchasePrice).toLocaleString()} • ရောင်း: ${Number(p.sellingPrice).toLocaleString()}`
+                            ) : (
+                              <span className={p.trackStock !== false && getAvailableBaseStock(p) <= 0 ? 'text-rose-600 font-bold' : ''}>
+                                Stock: {p.quantity} {p.unit}
+                                {p.trackStock !== false && getAvailableBaseStock(p) <= 0 ? ' (ကုန်နေ)' : ''}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -837,7 +983,11 @@ export const PosPage: React.FC<PosPageProps> = ({
                             key={u.unitName}
                             type="button"
                             onClick={() => addUnitToCart(p, u)}
-                            className="px-2.5 py-1.5 rounded-xl bg-[#F0ECFC] hover:bg-[#D3C2FE]/60 text-[#3B1F9F] font-bold text-xs min-h-[38px] tabular-nums"
+                            className={`px-2.5 py-1.5 rounded-xl font-bold text-xs min-h-[38px] tabular-nums ${
+                              !isPurchase && p.trackStock !== false && getAvailableBaseStock(p) <= 0
+                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200'
+                                : 'bg-[#F0ECFC] hover:bg-[#D3C2FE]/60 text-[#3B1F9F]'
+                            }`}
                           >
                             {u.unitName} • {Number(isPurchase ? u.purchasePrice : u.sellingPrice).toLocaleString()}
                           </button>
@@ -853,13 +1003,18 @@ export const PosPage: React.FC<PosPageProps> = ({
                   const imgSrc = resolveProductImageUrl(p.imageUri);
                   const inCartQty = getCartQtyForProduct(p.id);
                   const displayPrice = isPurchase ? p.purchasePrice : p.sellingPrice;
+                  const isOutOfStock = !isPurchase && p.trackStock !== false && getAvailableBaseStock(p) <= 0;
                   return (
                     <button
                       key={p.productKey}
                       type="button"
                       onClick={() => handleProductClick(p)}
                       className={`group bg-white rounded-2xl border ${
-                        inCartQty > 0 ? 'border-[#3B1F9F] ring-1 ring-[#3B1F9F]/25' : 'border-slate-200'
+                        inCartQty > 0
+                          ? 'border-[#3B1F9F] ring-1 ring-[#3B1F9F]/25'
+                          : isOutOfStock
+                            ? 'border-rose-200'
+                            : 'border-slate-200'
                       } hover:border-[#3B1F9F] hover:shadow-sm active:scale-[0.97] transition overflow-hidden flex flex-col text-left`}
                     >
                       <div className="w-full aspect-square bg-[#D3C2FE]/45 flex items-center justify-center overflow-hidden relative">
@@ -867,18 +1022,27 @@ export const PosPage: React.FC<PosPageProps> = ({
                           <img
                             src={imgSrc}
                             alt={p.name}
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            className={`w-full h-full object-cover group-hover:scale-105 transition-transform duration-200 ${
+                              isOutOfStock ? 'opacity-65' : ''
+                            }`}
                           />
                         ) : (
-                          <span className="text-2xl sm:text-3xl text-[#533B78]/70">📦</span>
+                          <span className={`text-2xl sm:text-3xl text-[#533B78]/70 ${isOutOfStock ? 'opacity-60' : ''}`}>
+                            📦
+                          </span>
                         )}
                         <span
-                          className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-white/90 text-[10px] font-bold tabular-nums ${
+                          className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-white/95 text-[10px] font-bold tabular-nums ${
                             Number(p.quantity) <= 0 ? 'text-rose-600' : 'text-slate-700'
                           } shadow-2xs`}
                         >
                           {p.quantity}
                         </span>
+                        {isOutOfStock && inCartQty === 0 && (
+                          <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[9px] font-extrabold shadow-2xs">
+                            ကုန်နေ
+                          </span>
+                        )}
                         {inCartQty > 0 && (
                           <span className="absolute top-1.5 right-1.5 min-w-[22px] h-[22px] px-1.5 rounded-full bg-[#3B1F9F] text-white text-[11px] font-extrabold flex items-center justify-center shadow tabular-nums">
                             {inCartQty}
@@ -888,7 +1052,7 @@ export const PosPage: React.FC<PosPageProps> = ({
                           {Number(displayPrice).toLocaleString()}
                         </span>
                       </div>
-                      <div className="w-full bg-[#533B78] px-2 py-2 text-center">
+                      <div className={`w-full px-2 py-2 text-center ${isOutOfStock ? 'bg-rose-900/90' : 'bg-[#533B78]'}`}>
                         <div className="font-bold text-[11px] sm:text-xs text-white truncate leading-tight">
                           {p.name}
                         </div>
@@ -1687,6 +1851,47 @@ export const PosPage: React.FC<PosPageProps> = ({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Out of Stock / Insufficient Stock Alert Dialog */}
+      {stockAlertModal?.open && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setStockAlertModal(null)}
+        >
+          <div
+            className="bg-white w-full max-w-sm rounded-3xl shadow-2xl border border-rose-200 overflow-hidden animate-check-pop"
+            onClick={(e) => e.stopPropagation()}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="stockAlertTitle"
+          >
+            <div className="p-6 text-center space-y-3">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600">
+                <PackageX className="w-7 h-7" />
+              </div>
+              <h3 id="stockAlertTitle" className="text-lg font-extrabold text-slate-900">
+                {stockAlertModal.availableQty <= 0 ? 'ပစ္စည်းကုန်နေပါသည်' : 'Stock မလုံလောက်ပါ'}
+              </h3>
+              <div className="rounded-2xl bg-rose-50/70 border border-rose-100 px-3.5 py-2.5 text-sm font-bold text-rose-800 break-words">
+                {stockAlertModal.productName}
+              </div>
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                {stockAlertModal.availableQty <= 0
+                  ? 'လက်ကျန် Stock 0 ဖြစ်နေသောကြောင့် ရောင်းချခွင့်မရှိပါ။ Stock ထပ်ဖြည့်ပြီးမှသာ ရောင်းချနိုင်ပါမည်။'
+                  : `လက်ကျန် Stock (${stockAlertModal.availableQty} ${stockAlertModal.unitName}) သာ ကျန်ရှိသောကြောင့် ထပ်မံထည့်သွင်း၍ မရပါ။`}
+              </p>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setStockAlertModal(null)}
+                className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold shadow-sm transition"
+              >
+                နားလည်ပါပြီ
+              </button>
+            </div>
           </div>
         </div>
       )}

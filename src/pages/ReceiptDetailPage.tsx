@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { extractOrderItemsSafe, fmtMoney, formatDateTimeDisplay, getCurrencySymbol } from '../lib/format';
+import { extractOrderItemsSafe, fmtMoney, formatDateTimeDisplay, getCurrencySymbol, normalizePaymentLabel } from '../lib/format';
 import { idbPut } from '../lib/idb';
 import { getThermalPrinterState, printReceiptSmart } from '../lib/printer';
 import { deletePosOrderRecord, fetchSingleVoucherDetailsFromServer } from '../lib/sync';
@@ -173,7 +173,7 @@ export const ReceiptDetailPage: React.FC<ReceiptDetailPageProps> = ({
               {balAmt > 0 ? `အကြွေး • ကျန်ငွေ ${fmtMoney(balAmt)}` : '✓ ငွေရှင်းပြီး (Paid)'}
             </span>
             <span className="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-700">
-              {v.paymentMethod || 'CASH'}
+              {normalizePaymentLabel(v.paymentMethod)}
             </span>
           </div>
         </div>

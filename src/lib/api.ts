@@ -208,6 +208,28 @@ export async function clearSavedSession(): Promise<void> {
   }
 }
 
+const EXPLICIT_ACTIVE_STATUSES = new Set(['on', 'active', 'true', '1', 'ok']);
+const EXPLICIT_DISABLED_STATUSES = new Set([
+  'off',
+  'disabled',
+  'suspended',
+  'blocked',
+  'expired',
+  'inactive',
+  'deleted',
+  'banned',
+  'false',
+  '0',
+]);
+
+export function isSessionStatusActive(status: unknown): boolean {
+  return EXPLICIT_ACTIVE_STATUSES.has(String(status ?? '').trim().toLowerCase());
+}
+
+export function isExplicitAccountDisabledStatus(status: unknown): boolean {
+  return EXPLICIT_DISABLED_STATUSES.has(String(status ?? '').trim().toLowerCase());
+}
+
 export async function apiFetch<T = Record<string, unknown>>(
   op: GatewayOp,
   options: {
@@ -221,7 +243,7 @@ export async function apiFetch<T = Record<string, unknown>>(
   const sess = sessionOverride || (await getSavedSession());
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Device-Id': getDeviceId(),
+    'X-Device-Id': sess?.deviceId || getDeviceId(),
     ...(options.headers || {}),
   };
   if (sess?.authToken) {
@@ -242,7 +264,26 @@ export async function apiFetch<T = Record<string, unknown>>(
       }),
       signal: controller.signal,
     });
-    const data = (await res.json().catch(() => ({}))) as T & { success?: boolean; message?: string; status?: string };
+    let data = {} as T & { success?: boolean; message?: string; status?: string };
+    let parseFailed = false;
+    try {
+      const text = await res.text();
+      if (text) {
+        data = JSON.parse(text) as T & { success?: boolean; message?: string; status?: string };
+      }
+    } catch {
+      parseFailed = true;
+    }
+    if (parseFailed && !res.ok) {
+      return {
+        statusCode: res.status || 502,
+        data: {
+          success: false,
+          message: 'Server response format error',
+        } as T & { success?: boolean; message?: string; status?: string },
+        networkError: false,
+      };
+    }
     return { statusCode: res.status, data, networkError: false };
   } catch (err: unknown) {
     const isTimeout = err instanceof Error && err.name === 'AbortError';
@@ -269,6 +310,10 @@ function normalizeUserSession(
   const u = (raw?.user as Record<string, unknown>) || {};
   const roleStr = String(u.role || u.role_name || raw?.role || fallback.role || 'ADMIN').toUpperCase();
   const role: UserRole = roleStr === 'CASHIER' ? 'CASHIER' : roleStr === 'MANAGER' ? 'MANAGER' : 'ADMIN';
+  const rawStatus = raw?.status ?? u.status ?? fallback.status ?? 'on';
+  const normalizedStatus = isSessionStatusActive(rawStatus)
+    ? 'on'
+    : String(rawStatus || 'on').trim().toLowerCase();
   return {
     authToken: String(raw?.authToken || fallback.authToken || ''),
     phoneNo: String(u.phoneNo || u.phone_no || raw?.phoneNo || fallback.phoneNo || '').trim(),
@@ -277,7 +322,7 @@ function normalizeUserSession(
     businessType: String(u.businessType ?? u.business_type ?? raw?.businessType ?? fallback.businessType ?? ''),
     address: String(u.address ?? raw?.address ?? fallback.address ?? ''),
     role,
-    status: String(raw?.status || u.status || fallback.status || 'on'),
+    status: normalizedStatus,
     joinCode: String(u.joinCode ?? u.join_code ?? raw?.joinCode ?? fallback.joinCode ?? ''),
     adminPhone: String(u.adminPhone ?? u.admin_phone ?? raw?.adminPhone ?? fallback.adminPhone ?? ''),
     expiresAt: Number(raw?.expiresAt ?? u.expiresAt ?? u.expires_at ?? fallback.expiresAt ?? 0) || 0,
@@ -398,7 +443,7 @@ export async function registerUser({
       },
       deviceId
     );
-    if (sessData.status === 'on' && sessData.authToken) {
+    if (isSessionStatusActive(sessData.status) && sessData.authToken) {
       await clearAllLocalData();
       await saveSession(sessData);
     }
@@ -427,8 +472,9 @@ export async function checkRemoteAccountStatus(sess: UserSession | null): Promis
   if (!sess?.phoneNo) {
     return { ok: false, status: 'not_found', message: 'Session မရှိပါ' };
   }
-  if (!navigator.onLine) {
-    return { ok: sess.status === 'on', offline: true, session: sess };
+  const localActive = isSessionStatusActive(sess.status);
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: localActive, offline: true, session: sess };
   }
 
   const { statusCode, data, networkError } = await apiFetch<Record<string, unknown>>(
@@ -443,31 +489,55 @@ export async function checkRemoteAccountStatus(sess: UserSession | null): Promis
     sess
   );
 
-  if (networkError) {
-    return { ok: sess.status === 'on', offline: true, session: sess, message: data.message };
+  // Treat network failures, proxy/upstream 5xx, rate-limit (429), and unparseable proxy error pages
+  // as temporary connectivity/server issues rather than account suspension.
+  if (
+    networkError ||
+    statusCode === 0 ||
+    statusCode === 429 ||
+    statusCode >= 500 ||
+    data.message === 'Server response format error'
+  ) {
+    return { ok: localActive, offline: true, session: sess, message: data.message };
   }
 
-  if (statusCode === 401 || statusCode === 403 || statusCode === 404 || data.status === 'not_found') {
+  const rawUser = data.user as Record<string, unknown> | undefined;
+  const rawResponseStatus = data.status ?? rawUser?.status;
+  const rawStatusLower = String(rawResponseStatus ?? '').trim().toLowerCase();
+
+  if (statusCode === 401 || statusCode === 403 || statusCode === 404 || rawStatusLower === 'not_found') {
     await clearAllLocalData();
     return {
       ok: false,
-      status: String(data.status || 'not_found'),
+      status: String(rawResponseStatus || 'not_found'),
       message: String(data.message || 'အကောင့် Session သက်တမ်းကုန်ဆုံးသွားပါသည် သို့မဟုတ် မရှိတော့ပါ'),
     };
   }
 
   const updated = normalizeUserSession(data, sess, sess.deviceId);
-  if (data.success && updated.status === 'on') {
+
+  if (isExplicitAccountDisabledStatus(rawResponseStatus)) {
+    await saveSession(updated);
+    return {
+      ok: false,
+      status: updated.status || 'off',
+      message: String(data.message || 'အကောင့် ခေတ္တပိတ်ထားပါသည် / သက်တမ်းကုန်ဆုံးပါသည်'),
+      session: updated,
+    };
+  }
+
+  if (statusCode === 200 && data.success) {
     await saveSession(updated);
     return { ok: true, session: updated };
   }
 
-  await saveSession(updated);
+  // Non-authoritative failure (e.g. transient 200 { success: false } or 4xx glitch without disabled status):
+  // keep local session active instead of unexpectedly logging the user out.
   return {
-    ok: false,
-    status: updated.status || 'off',
-    message: String(data.message || 'အကောင့် ခေတ္တပိတ်ထားပါသည် / သက်တမ်းကုန်ဆုံးပါသည်'),
-    session: updated,
+    ok: localActive,
+    offline: true,
+    session: sess,
+    message: data.message,
   };
 }
 

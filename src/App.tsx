@@ -223,7 +223,11 @@ export default function App() {
         await clearAllLocalData();
         clearAllLocalState();
         setAuthStatusMsg(st.message || 'အကောင့် ခေတ္တပိတ်ထားပါသည် / သက်တမ်းကုန်ဆုံးပါသည်');
+        setAuthJoinCode(st.session?.joinCode || '');
         setSession(null);
+        return;
+      }
+      if (st.offline) {
         return;
       }
       const activeSess = st.session || session;

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { loginUser, registerUser } from '../lib/api';
+import { PWAInstallButton } from './PWAInstallButton';
 import type { UserRole, UserSession } from '../types';
 
 interface AuthViewProps {
@@ -96,7 +97,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
   return (
     <div className="min-h-screen w-full flex items-center justify-center p-4 bg-slate-100">
       <div className="w-full max-w-md bg-white rounded-2xl shadow-lg p-6 border border-slate-200">
+        <div className="flex justify-end mb-1 empty:hidden">
+          <PWAInstallButton />
+        </div>
         <div className="text-center mb-5">
+          <img src="/icon.svg" alt="UN Mobile POS" className="w-14 h-14 rounded-2xl mx-auto mb-2.5 shadow-sm" />
           <h1 className="text-2xl font-bold text-indigo-700">UN Mobile Pos</h1>
           <p className="text-xs text-slate-500 mt-1">Web POS</p>
         </div>

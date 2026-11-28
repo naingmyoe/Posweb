@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  buildUniquePaymentOptions,
   dateKeyFromMs,
   extractOrderItemsSafe,
   fmtMoney,
   formatDateTimeDisplay,
   monthKeyFromMs,
+  normalizePaymentLabel,
 } from '../lib/format';
 import type { MasterItem, OrderRecord } from '../types';
 
@@ -68,11 +70,12 @@ export const OrdersListPage: React.FC<OrdersListPageProps> = ({
   }, [scopedOrders, customers, suppliers, isPurchase]);
 
   const paymentOptions = useMemo(() => {
-    return Array.from(
-      new Set([
-        ...payments.map((pm) => String(pm.name || '').trim()).filter(Boolean),
-        ...scopedOrders.map((o) => String(o.voucher?.paymentMethod || '').trim()).filter(Boolean),
-      ])
+    return buildUniquePaymentOptions(
+      [
+        ...payments.map((pm) => pm.name),
+        ...scopedOrders.map((o) => o.voucher?.paymentMethod),
+      ],
+      false
     );
   }, [scopedOrders, payments]);
 
@@ -92,12 +95,14 @@ export const OrdersListPage: React.FC<OrdersListPageProps> = ({
       const v = o.voucher;
       const rNo = String(v.receiptNo || o.clientOrderId || '').toLowerCase();
       const cName = String(v.customerName || 'Not Register').trim();
-      const pMethod = String(v.paymentMethod || 'CASH').trim();
+      const pMethod = normalizePaymentLabel(v.paymentMethod || 'Cash') || 'Cash';
       const ts = Number(v.timestamp || o.createdAt || 0);
 
       if (q && !rNo.includes(q) && !cName.toLowerCase().includes(q)) return false;
       if (partyFilter !== 'ALL' && cName !== partyFilter) return false;
-      if (payFilter !== 'ALL' && pMethod !== payFilter) return false;
+      if (payFilter !== 'ALL' && pMethod.toLowerCase() !== normalizePaymentLabel(payFilter).toLowerCase()) {
+        return false;
+      }
 
       if (ts > 0 && dateMode !== 'ALL') {
         if (dateMode === 'DAY' && dayValue && dateKeyFromMs(ts) !== dayValue) return false;
@@ -288,7 +293,7 @@ export const OrdersListPage: React.FC<OrdersListPageProps> = ({
                           {rNo}
                         </span>
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
-                          {v.paymentMethod || 'CASH'}
+                          {normalizePaymentLabel(v.paymentMethod || 'Cash') || 'Cash'}
                         </span>
                         {bal > 0 && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 tabular-nums">

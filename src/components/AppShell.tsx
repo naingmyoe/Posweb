@@ -6,6 +6,7 @@ import {
   saveAppearance,
   type AppearancePrefs,
 } from '../lib/theme';
+import { PWAInstallButton } from './PWAInstallButton';
 import type { ConfirmModalState, NoticeState, PageKey, UserSession } from '../types';
 
 export interface ShellCounts {
@@ -203,13 +204,13 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const settingsGroupItems: DrawerNavItem[] = isCashier
     ? [
-        { icon: '⚙️', label: 'Settings', action: 'page_settings', pageKey: 'settings' },
-        { icon: '👤', label: 'Profile', action: 'page_profile', pageKey: 'profile' },
+        { icon: '⚙️', label: 'ဆက်တင်များ', action: 'page_settings', pageKey: 'settings' },
+        { icon: '👤', label: 'ပရိုဖိုင်', action: 'page_profile', pageKey: 'profile' },
       ]
     : [
-        { icon: '👥', label: 'Accounts', action: 'page_accounts', pageKey: 'accounts', badge: counts.accounts > 0 ? counts.accounts : undefined },
-        { icon: '⚙️', label: 'Settings', action: 'page_settings', pageKey: 'settings' },
-        { icon: '👤', label: 'Profile', action: 'page_profile', pageKey: 'profile' },
+        { icon: '👥', label: 'အကောင့်များ', action: 'page_accounts', pageKey: 'accounts', badge: counts.accounts > 0 ? counts.accounts : undefined },
+        { icon: '⚙️', label: 'ဆက်တင်များ', action: 'page_settings', pageKey: 'settings' },
+        { icon: '👤', label: 'ပရိုဖိုင်', action: 'page_profile', pageKey: 'profile' },
       ];
 
   const sections: DrawerNavSection[] = isCashier
@@ -323,6 +324,11 @@ export const AppShell: React.FC<AppShellProps> = ({
           >
             ☰
           </button>
+          <img
+            src="/icon.svg"
+            alt="UN Mobile POS"
+            className="w-8 h-8 rounded-xl shrink-0 shadow-2xs"
+          />
           <div className="min-w-0">
             <span className="font-bold text-base sm:text-lg text-indigo-700 truncate block leading-tight">
               UN Mobile Pos
@@ -334,6 +340,8 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 justify-end relative">
+          <PWAInstallButton />
+
           <button
             type="button"
             onClick={() => handleBottomPage('pos')}

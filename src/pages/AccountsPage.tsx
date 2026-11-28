@@ -131,205 +131,212 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ session, onNotice, o
   const totalShopAccounts = 1 + (isCashier ? 0 : cashiers.length);
 
   return (
-    <div className="max-w-3xl mx-auto space-y-4">
+    <div className="max-w-6xl mx-auto space-y-4">
       <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
           <div>
-            <h2 className="font-bold text-base sm:text-lg text-slate-900">👥 Accounts</h2>
+            <h2 className="font-bold text-base sm:text-lg text-slate-900">👥 အကောင့်များ</h2>
             <p className="text-xs text-slate-500">
               Cashier နှင့် Branch Manager အကောင့်များကို Join Code ဖြင့် ချိတ်ဆက်စီမံရန်
             </p>
           </div>
-          {!isCashier && (
-            <button
-              type="button"
-              onClick={loadAll}
-              disabled={loading}
-              className="px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold"
-            >
-              {loading ? '⏳ Loading...' : '🔄 Refresh'}
-            </button>
-          )}
-        </div>
-
-        <div className="p-4 sm:p-6 space-y-5">
-          {!isCashier && (
-            <div className="flex flex-wrap gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setJoinMode('cashier');
-                  setJoinCode('');
-                  setJoinError('');
-                }}
-                className="flex-1 min-w-[180px] py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold shadow-2xs transition"
-              >
-                + Add Cashier Account
-              </button>
-              {isAdmin && (
+          <div className="flex items-center gap-2 flex-wrap">
+            {!isCashier && (
+              <>
                 <button
                   type="button"
                   onClick={() => {
-                    setJoinMode('manager');
+                    setJoinMode('cashier');
                     setJoinCode('');
                     setJoinError('');
                   }}
-                  className="flex-1 min-w-[180px] py-2.5 px-4 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs sm:text-sm font-bold shadow-2xs transition"
+                  className="py-2 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-2xs transition"
                 >
-                  + Add Manager Account
+                  + Cashier ထည့်ရန်
                 </button>
-              )}
-            </div>
-          )}
-
-          <div className="space-y-2.5">
-            <h3 className="font-bold text-sm text-slate-800">
-              {totalShopAccounts} Account(s) In {role === 'MANAGER' ? 'Branch' : 'Shop'}
-            </h3>
-
-            <div className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-bold text-sm text-slate-900">{session.username || 'User'}</span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white">
-                    {role}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                    Active
-                  </span>
-                </div>
-                <div className="text-xs text-slate-600">
-                  <span className="font-mono">{session.phoneNo || ''}</span>
-                  {session.businessName && ` • 🏪 ${session.businessName}`}
-                </div>
-              </div>
-              <span className="text-[11px] font-bold text-indigo-700 bg-white px-2.5 py-1 rounded-lg border border-indigo-200">
-                Current Account
-              </span>
-            </div>
-
-            {!isCashier &&
-              (cashiers.length === 0 ? (
-                <div className="text-center py-6 text-xs text-slate-400 rounded-2xl border border-slate-200">
-                  ချိတ်ဆက်ထားသော Cashier အကောင့် မရှိသေးပါ
-                </div>
-              ) : (
-                <div className="rounded-2xl border border-slate-200 divide-y divide-slate-100">
-                  {cashiers.map((c) => {
-                    const isOn = String(c.status || '').toLowerCase() === 'on';
-                    return (
-                      <div key={c.phoneNo} className="p-3.5 flex flex-wrap items-center justify-between gap-3">
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-sm text-slate-900">{c.username}</span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
-                              CASHIER
-                            </span>
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                isOn ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
-                              }`}
-                            >
-                              {isOn ? 'Active' : c.status || 'Pending'}
-                            </span>
-                          </div>
-                          <div className="text-xs text-slate-500">
-                            <span className="font-mono">{c.phoneNo}</span>
-                            {c.joinCode && (
-                              <>
-                                {' '}
-                                • Code: <b className="font-mono">{c.joinCode}</b>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveCashier(c)}
-                          className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setJoinMode('manager');
+                      setJoinCode('');
+                      setJoinError('');
+                    }}
+                    className="py-2 px-3.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-2xs transition"
+                  >
+                    + Manager ထည့်ရန်
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={loadAll}
+                  disabled={loading}
+                  className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-800 text-xs font-bold"
+                >
+                  {loading ? '⏳ ဖွင့်နေသည်...' : '🔄 ပြန်စစ်မည်'}
+                </button>
+              </>
+            )}
           </div>
+        </div>
 
-          {isAdmin && (
-            <div className="pt-3 border-t border-slate-200 space-y-2.5">
+        <div className="p-4 sm:p-6">
+          <div className={`grid grid-cols-1 ${isAdmin ? 'lg:grid-cols-12' : ''} gap-5 items-start`}>
+            {/* Left / Main Column: Current Account + Cashiers */}
+            <div className={`${isAdmin ? 'lg:col-span-6' : ''} space-y-4`}>
               <div className="flex items-center justify-between">
                 <h3 className="font-bold text-sm text-slate-800">
-                  🏬 Branch Managers ({managers.length} ဆိုင်ခွဲ)
+                  {role === 'MANAGER' ? 'ဆိုင်ခွဲ' : 'ဆိုင်'}အတွင်း အကောင့် ({totalShopAccounts}) ခု
                 </h3>
               </div>
-              {managers.length === 0 ? (
-                <div className="text-center py-6 text-xs text-slate-400 rounded-2xl border border-slate-200">
-                  ချိတ်ဆက်ထားသော Branch Manager မရှိသေးပါ။ &quot;+ Add Manager Account&quot; ကိုနှိပ်ပြီး 6-digit
-                  Join Code ထည့်ပါ။
+
+              <div className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-sm text-slate-900">{session.username || 'အသုံးပြုသူ'}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white">
+                      {role}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                      ဖွင့်ထား
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-600">
+                    <span className="font-mono">{session.phoneNo || ''}</span>
+                    {session.businessName && ` • 🏪 ${session.businessName}`}
+                  </div>
                 </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {managers.map((m) => {
-                    const isOn = String(m.status || '').toLowerCase() === 'on';
-                    const isBusyToggle = togglingPhone === m.phoneNo;
-                    return (
-                      <div
-                        key={m.phoneNo}
-                        className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3"
-                      >
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-sm text-slate-900">
-                              {m.businessName || m.username}
-                            </span>
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                isOn ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                <span className="text-[11px] font-bold text-indigo-700 bg-white px-2.5 py-1 rounded-lg border border-indigo-200">
+                  လက်ရှိအကောင့်
+                </span>
+              </div>
+
+              {!isCashier &&
+                (cashiers.length === 0 ? (
+                  <div className="text-center py-8 text-xs text-slate-400 rounded-2xl border border-slate-200">
+                    ချိတ်ဆက်ထားသော Cashier အကောင့် မရှိသေးပါ
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-2.5">
+                    {cashiers.map((c) => {
+                      const isOn = String(c.status || '').toLowerCase() === 'on';
+                      return (
+                        <div
+                          key={c.phoneNo}
+                          className="p-3.5 rounded-2xl border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold text-sm text-slate-900">{c.username}</span>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
+                                CASHIER
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  isOn ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
+                                }`}
+                              >
+                                {isOn ? 'ဖွင့်ထား' : c.status || 'စောင့်ဆိုင်း'}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-500">
+                              <span className="font-mono">{c.phoneNo}</span>
+                              {c.joinCode && (
+                                <>
+                                  {' '}
+                                  • Code: <b className="font-mono">{c.joinCode}</b>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveCashier(c)}
+                            className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold shrink-0"
+                          >
+                            ဖယ်ရှားမည်
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+            </div>
+
+            {/* Right Column: Branch Managers (Admin Only) */}
+            {isAdmin && (
+              <div className="lg:col-span-6 pt-3 lg:pt-0 border-t lg:border-t-0 lg:border-l border-slate-200 lg:pl-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-sm text-slate-800">
+                    🏬 ဆိုင်ခွဲ Manager များ ({managers.length} ဆိုင်ခွဲ)
+                  </h3>
+                </div>
+                {managers.length === 0 ? (
+                  <div className="text-center py-8 px-4 text-xs text-slate-400 rounded-2xl border border-slate-200">
+                    ချိတ်ဆက်ထားသော Branch Manager မရှိသေးပါ။ &quot;+ Manager ထည့်ရန်&quot; ကိုနှိပ်ပြီး ဂဏန်း ၆ လုံး Join Code ထည့်ပါ။
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-2.5">
+                    {managers.map((m) => {
+                      const isOn = String(m.status || '').toLowerCase() === 'on';
+                      const isBusyToggle = togglingPhone === m.phoneNo;
+                      return (
+                        <div
+                          key={m.phoneNo}
+                          className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold text-sm text-slate-900">
+                                {m.businessName || m.username}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  isOn ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                                }`}
+                              >
+                                {isOn ? 'ဖွင့်ထား (ON)' : 'ပိတ်ထား (OFF)'}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-600 flex flex-wrap gap-x-3">
+                              <span>👤 {m.username}</span>
+                              <span className="font-mono">📞 {m.phoneNo}</span>
+                              {m.joinCode && (
+                                <span>
+                                  Code: <b className="font-mono text-indigo-700">{m.joinCode}</b>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isBusyToggle}
+                              onClick={() => handleToggleManager(m)}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
+                                isOn
+                                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
                               }`}
                             >
-                              {isOn ? 'Active (ON)' : 'Disabled (OFF)'}
-                            </span>
-                          </div>
-                          <div className="text-xs text-slate-600 flex flex-wrap gap-x-3">
-                            <span>👤 {m.username}</span>
-                            <span className="font-mono">📞 {m.phoneNo}</span>
-                            {m.joinCode && (
-                              <span>
-                                Code: <b className="font-mono text-indigo-700">{m.joinCode}</b>
-                              </span>
-                            )}
+                              {isBusyToggle ? 'ပြောင်းနေသည်...' : isOn ? 'ပိတ်မည်' : 'ဖွင့်မည်'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveManager(m)}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold"
+                            >
+                              ဖယ်ရှားမည်
+                            </button>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            disabled={isBusyToggle}
-                            onClick={() => handleToggleManager(m)}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
-                              isOn
-                                ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
-                                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
-                            }`}
-                          >
-                            {isBusyToggle ? 'Updating...' : isOn ? 'Turn OFF' : 'Turn ON'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveManager(m)}
-                            className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
@@ -338,7 +345,7 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ session, onNotice, o
           <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
               <h3 className="font-bold text-base text-slate-900">
-                👥 {joinMode === 'manager' ? 'Add Manager Account' : 'Add Cashier Account'}
+                👥 {joinMode === 'manager' ? 'Manager အကောင့်ထည့်ရန်' : 'Cashier အကောင့်ထည့်ရန်'}
               </h3>
               <button
                 type="button"
@@ -389,14 +396,14 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ session, onNotice, o
                   }}
                   className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
                 >
-                  Cancel
+                  မလုပ်တော့ပါ
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
                   className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold"
                 >
-                  {submitting ? 'Joining...' : joinMode === 'manager' ? 'Join Manager' : 'Join Cashier'}
+                  {submitting ? 'ချိတ်ဆက်နေသည်...' : joinMode === 'manager' ? 'Manager ချိတ်ဆက်မည်' : 'Cashier ချိတ်ဆက်မည်'}
                 </button>
               </div>
             </form>

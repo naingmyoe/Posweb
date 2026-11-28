@@ -6,6 +6,44 @@ import type {
   VoucherItemRecord,
 } from '../types';
 
+export function normalizePaymentLabel(raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'cash') return 'Cash';
+  if (lower === 'credit') return 'Credit';
+  return trimmed;
+}
+
+export function isProtectedPaymentMethod(raw: unknown): boolean {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  return lower === 'cash' || lower === 'credit';
+}
+
+export function buildUniquePaymentOptions(sources: Array<unknown>, ensureDefaults = true): string[] {
+  const map = new Map<string, string>();
+  for (const src of sources) {
+    const norm = normalizePaymentLabel(src);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (!map.has(key)) {
+      map.set(key, norm);
+    }
+  }
+  if (ensureDefaults) {
+    if (!map.has('cash')) {
+      const entries = Array.from(map.entries());
+      map.clear();
+      map.set('cash', 'Cash');
+      for (const [k, v] of entries) map.set(k, v);
+    }
+    if (!map.has('credit')) {
+      map.set('credit', 'Credit');
+    }
+  }
+  return Array.from(map.values());
+}
+
 export function getCurrencySymbol(): string {
   try {
     const val = localStorage.getItem('unpos_currency');

@@ -50,7 +50,7 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
   const [name, setName] = useState('');
   const [groupName, setGroupName] = useState('');
   const [barcode, setBarcode] = useState('');
-  const [unit, setUnit] = useState('Pc');
+  const [unit, setUnit] = useState('');
   const [purchasePrice, setPurchasePrice] = useState('');
   const [sellingPrice, setSellingPrice] = useState('');
   const [quantity, setQuantity] = useState('');
@@ -129,7 +129,7 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
       setName('');
       setGroupName('');
       setBarcode('');
-      setUnit(units[0]?.name || 'Pc');
+      setUnit('');
       setPurchasePrice('');
       setSellingPrice('');
       setQuantity('');
@@ -171,15 +171,13 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
   };
 
   const addUnitTierRow = () => {
-    const buy = Number(purchasePrice) || 0;
-    const sell = Number(sellingPrice) || 0;
     setUnitPrices((prev) => [
       ...prev,
       {
-        unitName: 'Box',
-        conversionFactor: 10,
-        purchasePrice: buy * 10,
-        sellingPrice: sell * 10,
+        unitName: '',
+        conversionFactor: 0,
+        purchasePrice: 0,
+        sellingPrice: 0,
       },
     ]);
   };
@@ -190,9 +188,9 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
         if (i !== idx) return row;
         const next = { ...row, ...patch };
         if (patch.conversionFactor !== undefined) {
-          const factor = Math.max(1, Number(patch.conversionFactor) || 1);
-          next.purchasePrice = (Number(purchasePrice) || 0) * factor;
-          next.sellingPrice = (Number(sellingPrice) || 0) * factor;
+          const factor = Math.max(0, Number(patch.conversionFactor) || 0);
+          next.purchasePrice = factor > 0 ? (Number(purchasePrice) || 0) * factor : 0;
+          next.sellingPrice = factor > 0 ? (Number(sellingPrice) || 0) * factor : 0;
         }
         return next;
       })
@@ -711,6 +709,15 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
                 </div>
 
                 <div className="space-y-2">
+                  {unitPrices.length > 0 && (
+                    <div className="grid grid-cols-12 gap-1.5 px-2 text-[11px] font-semibold text-slate-500">
+                      <span className="col-span-3">ယူနစ်အမည်</span>
+                      <span className="col-span-2">ပါဝင်မှု</span>
+                      <span className="col-span-3">ဝယ်ဈေး</span>
+                      <span className="col-span-3">ရောင်းဈေး</span>
+                      <span className="col-span-1" />
+                    </div>
+                  )}
                   {unitPrices.map((u, idx) => (
                     <div
                       key={idx}
@@ -726,17 +733,21 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
                       <input
                         type="number"
                         min="2"
-                        value={u.conversionFactor}
-                        onChange={(e) => updateTier(idx, { conversionFactor: Number(e.target.value) || 1 })}
-                        placeholder="အရေအတွက်"
+                        value={zeroHint(u.conversionFactor)}
+                        onChange={(e) =>
+                          updateTier(idx, { conversionFactor: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                        placeholder="0"
                         className="col-span-2 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs tabular-nums"
                       />
                       <input
                         type="number"
                         min="0"
                         step="any"
-                        value={u.purchasePrice}
-                        onChange={(e) => updateTier(idx, { purchasePrice: Number(e.target.value) || 0 })}
+                        value={zeroHint(u.purchasePrice)}
+                        onChange={(e) =>
+                          updateTier(idx, { purchasePrice: Math.max(0, Number(e.target.value) || 0) })
+                        }
                         placeholder="0"
                         className="col-span-3 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs tabular-nums"
                       />
@@ -744,8 +755,10 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
                         type="number"
                         min="0"
                         step="any"
-                        value={u.sellingPrice}
-                        onChange={(e) => updateTier(idx, { sellingPrice: Number(e.target.value) || 0 })}
+                        value={zeroHint(u.sellingPrice)}
+                        onChange={(e) =>
+                          updateTier(idx, { sellingPrice: Math.max(0, Number(e.target.value) || 0) })
+                        }
                         placeholder="0"
                         className="col-span-3 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-xs tabular-nums"
                       />

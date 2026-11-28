@@ -11,7 +11,9 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_UPSTREAM = 'https://api.unmobileposmm.top';
 
 function resolveUpstreamOrigin(): string {
-  const raw = String(process.env.UPSTREAM_API_URL || '').trim().replace(/\/+$/, '');
+  const raw = String(process.env.UPSTREAM_API_URL || process.env.VITE_API_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
   if (!raw) return DEFAULT_UPSTREAM;
   try {
     const parsed = new URL(raw);

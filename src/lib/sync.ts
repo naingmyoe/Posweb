@@ -1,4 +1,5 @@
 import { apiFetch, getSavedSession, type GatewayOp } from './api';
+import { isProtectedPaymentMethod, normalizePaymentLabel } from './format';
 import { idbClear, idbDelete, idbGet, idbGetAll, idbPut, idbPutMany } from './idb';
 import type {
   CartItem,
@@ -398,15 +399,76 @@ export async function deleteUnitItem(id: string, session?: UserSession | null, f
 
 export async function getAllPayments(): Promise<MasterItem[]> {
   const list = await idbGetAll<MasterItem>('payments');
-  return list.sort((a, b) => (a.createdAt || 999999) - (b.createdAt || 999999));
+  const dedup = new Map<string, MasterItem>();
+  const toDeleteIds: string[] = [];
+  const sorted = [...list].sort((a, b) => (a.createdAt || 999999) - (b.createdAt || 999999));
+
+  for (const p of sorted) {
+    const normName = normalizePaymentLabel(p.name);
+    if (!normName) continue;
+    const key = normName.toLowerCase();
+    if (!dedup.has(key)) {
+      const fixed = normName !== p.name ? { ...p, name: normName } : p;
+      if (fixed !== p) {
+        await idbPut('payments', fixed);
+      }
+      dedup.set(key, fixed);
+    } else {
+      toDeleteIds.push(p.id);
+    }
+  }
+
+  for (const delId of toDeleteIds) {
+    await idbDelete('payments', delId);
+  }
+
+  if (!dedup.has('cash')) {
+    const cashItem: MasterItem = {
+      id: 'pay_default_cash',
+      name: 'Cash',
+      syncStatus: 'synced',
+      createdAt: 1,
+    };
+    await idbPut('payments', cashItem);
+    dedup.set('cash', cashItem);
+  }
+  if (!dedup.has('credit')) {
+    const creditItem: MasterItem = {
+      id: 'pay_default_credit',
+      name: 'Credit',
+      syncStatus: 'synced',
+      createdAt: 2,
+    };
+    await idbPut('payments', creditItem);
+    dedup.set('credit', creditItem);
+  }
+
+  return Array.from(dedup.values()).sort((a, b) => {
+    const aRank = a.name.toLowerCase() === 'cash' ? 0 : a.name.toLowerCase() === 'credit' ? 1 : 2;
+    const bRank = b.name.toLowerCase() === 'cash' ? 0 : b.name.toLowerCase() === 'credit' ? 1 : 2;
+    if (aRank !== bRank) return aRank - bRank;
+    return (a.createdAt || 999999) - (b.createdAt || 999999);
+  });
 }
 
 export async function savePaymentItem(item: Partial<MasterItem>, session?: UserSession | null) {
   const s = session || (await getSavedSession());
   if (isCashierRole(s)) return { ok: false, message: 'Cashier အကောင့်ဖြင့် ပြင်ဆင်ခွင့် မရှိပါ' };
-  const name = String(item.name || '').trim();
+  const name = normalizePaymentLabel(item.name);
   if (!name) return { ok: false, message: 'ငွေပေးချေမှုအမည် ဖြည့်ပါ' };
   const prevExisting = item.id ? await idbGet<MasterItem>('payments', item.id) : null;
+  if (prevExisting && isProtectedPaymentMethod(prevExisting.name)) {
+    return {
+      ok: false,
+      message: 'Cash နှင့် Credit သည် Default ငွေပေးချေမှု ဖြစ်သောကြောင့် ပြင်ဆင်ခွင့် မရှိပါ',
+    };
+  }
+  if (isProtectedPaymentMethod(name)) {
+    return {
+      ok: false,
+      message: 'Cash နှင့် Credit သည် Default ငွေပေးချေမှုအဖြစ် ပါဝင်ပြီးသား ဖြစ်ပါသည်',
+    };
+  }
   const oldName = String(prevExisting?.name || '').trim();
   const allExisting = await getAllPayments();
   const dup = allExisting.find((p) => String(p.id) !== String(item.id || '') && p.name.trim().toLowerCase() === name.toLowerCase());
@@ -440,9 +502,16 @@ export async function savePaymentItem(item: Partial<MasterItem>, session?: UserS
 
 export async function deletePaymentItem(id: string, session?: UserSession | null, fallbackName = '') {
   const s = session || (await getSavedSession());
-  if (isCashierRole(s)) return { ok: false, cloudSynced: false };
+  if (isCashierRole(s)) return { ok: false, cloudSynced: false, message: 'Cashier အကောင့်ဖြင့် ဖျက်ခွင့် မရှိပါ' };
   const existing = await idbGet<MasterItem>('payments', id);
   const targetName = String(existing?.name || fallbackName || '').trim();
+  if (isProtectedPaymentMethod(targetName)) {
+    return {
+      ok: false,
+      cloudSynced: false,
+      message: 'Cash နှင့် Credit သည် Default ငွေပေးချေမှု ဖြစ်သောကြောင့် ဖျက်ခွင့် မရှိပါ',
+    };
+  }
   const all = await idbGetAll<MasterItem>('payments');
   for (const p of all) {
     if (String(p.id) === String(id) || (targetName && String(p.name || '').trim().toLowerCase() === targetName.toLowerCase())) {
@@ -1045,6 +1114,32 @@ export async function createOfflinePosOrder({
     return { ok: false, message: 'Cart ထဲ ပစ္စည်းမရှိပါ' };
   }
 
+  const allProds = await idbGetAll<Product>('products');
+  if (!isPurchase) {
+    const requestedUnitsByKey = new Map<string, { product: Product; units: number }>();
+    for (const c of cartItems) {
+      const found = allProds.find((p) => String(p.id) === String(c.productId) || p.name === c.productName);
+      if (found && found.trackStock !== false) {
+        const key = String(found.id);
+        const units = (Number(c.quantity) || 1) * Math.max(1, Number(c.conversionFactor) || 1);
+        const prev = requestedUnitsByKey.get(key);
+        requestedUnitsByKey.set(key, { product: found, units: (prev?.units || 0) + units });
+      }
+    }
+    for (const { product, units } of requestedUnitsByKey.values()) {
+      const avail = Number(product.quantity) || 0;
+      if (avail <= 0) {
+        return { ok: false, message: `"${product.name}" ပစ္စည်းကုန်နေပါသည် (Stock 0)` };
+      }
+      if (units > avail) {
+        return {
+          ok: false,
+          message: `"${product.name}" လက်ကျန် Stock (${avail} ${product.unit || 'Pc'}) သာ ကျန်ရှိပါသည်`,
+        };
+      }
+    }
+  }
+
   const nowDate = new Date();
   const now = nowDate.getTime();
   const receiptNo = generateRoleReceiptNo(session?.role || 'ADMIN', nowDate, isPurchase);
@@ -1103,7 +1198,6 @@ export async function createOfflinePosOrder({
 
   await idbPut('orders', orderRecord);
 
-  const allProds = await idbGetAll<Product>('products');
   for (const c of cartItems) {
     const found = allProds.find((p) => String(p.id) === String(c.productId) || p.name === c.productName);
     if (found && found.trackStock !== false) {
@@ -1684,17 +1778,43 @@ export async function pullProductsFromServer(session: UserSession) {
       return x.syncStatus !== 'synced' && n && !delPayments.has(n) && !srvPayNames.has(n);
     });
     await idbClear('payments');
-    for (const pp of pendingP) await idbPut('payments', pp);
+    const seenPay = new Set<string>();
+    for (const pp of pendingP) {
+      const norm = normalizePaymentLabel(pp.name);
+      if (!norm || seenPay.has(norm.toLowerCase())) continue;
+      seenPay.add(norm.toLowerCase());
+      await idbPut('payments', { ...pp, name: norm });
+    }
     for (let i = 0; i < srvPayments.length; i++) {
       const item = srvPayments[i];
       const obj = item as Record<string, unknown>;
-      const name = typeof item === 'string' ? item.trim() : String(obj.method || obj.name || '').trim();
-      if (!name || delPayments.has(name.toLowerCase())) continue;
+      const rawName = typeof item === 'string' ? item.trim() : String(obj.method || obj.name || '').trim();
+      const name = normalizePaymentLabel(rawName);
+      if (!name) continue;
+      const lower = name.toLowerCase();
+      if ((!isProtectedPaymentMethod(name) && delPayments.has(lower)) || seenPay.has(lower)) continue;
+      seenPay.add(lower);
       await idbPut('payments', {
-        id: typeof item === 'object' && obj.id ? String(obj.id) : `pay_srv_${name}`,
+        id: typeof item === 'object' && obj.id ? String(obj.id) : `pay_srv_${lower}`,
         name,
         syncStatus: 'synced',
         createdAt: typeof item === 'object' && Number(obj.date) ? Number(obj.date) : Date.now() + i,
+      });
+    }
+    if (!seenPay.has('cash')) {
+      await idbPut('payments', {
+        id: 'pay_default_cash',
+        name: 'Cash',
+        syncStatus: 'synced',
+        createdAt: 1,
+      });
+    }
+    if (!seenPay.has('credit')) {
+      await idbPut('payments', {
+        id: 'pay_default_credit',
+        name: 'Credit',
+        syncStatus: 'synced',
+        createdAt: 2,
       });
     }
   }

@@ -1,4 +1,5 @@
 import React from 'react';
+import { normalizePaymentLabel } from '../lib/format';
 import type { ExpenseRecord, MasterItem, OrderRecord, PageKey, Product, UserSession } from '../types';
 
 interface DashboardPageProps {
@@ -239,7 +240,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       <div className="font-bold text-slate-900 flex items-center gap-2">
                         <span>{v.receiptNo}</span>
                         <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[10px] text-slate-600">
-                          {v.paymentMethod || 'CASH'}
+                          {normalizePaymentLabel(v.paymentMethod)}
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-500 truncate mt-0.5">

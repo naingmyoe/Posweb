@@ -1,5 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { dateKeyFromMs, fmtMoney, getCurrencySymbol } from '../lib/format';
+import {
+  buildUniquePaymentOptions,
+  dateKeyFromMs,
+  fmtMoney,
+  getCurrencySymbol,
+  normalizePaymentLabel,
+} from '../lib/format';
 import {
   deleteExpenseCategoryItem,
   deleteExpenseRecord,
@@ -47,7 +53,7 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
   const [expTitle, setExpTitle] = useState('');
   const [expCategory, setExpCategory] = useState('');
   const [expAmount, setExpAmount] = useState('');
-  const [expPay, setExpPay] = useState('CASH');
+  const [expPay, setExpPay] = useState('Cash');
   const [expDate, setExpDate] = useState(dateKeyFromMs());
   const [expNote, setExpNote] = useState('');
 
@@ -68,12 +74,17 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
     return Array.from(new Set(names));
   }, [categories, expCategory]);
 
+  const paymentDropdownOptions = useMemo(
+    () => buildUniquePaymentOptions(['Cash', ...payments.map((pm) => pm.name), expPay], false),
+    [payments, expPay]
+  );
+
   const openExpenseModal = (exp: ExpenseRecord | null) => {
     setEditingExp(exp);
     setExpTitle(exp?.title || '');
     setExpCategory(exp?.category || categories[0]?.name || 'အထွေထွေ');
     setExpAmount(exp ? String(exp.amount) : '');
-    setExpPay(exp?.paymentMethod || payments[0]?.name || 'CASH');
+    setExpPay(normalizePaymentLabel(exp?.paymentMethod || payments[0]?.name || 'Cash') || 'Cash');
     setExpDate(exp ? dateKeyFromMs(exp.createdAt) : dateKeyFromMs());
     setExpNote(exp?.note || '');
     setExpModalOpen(true);
@@ -500,7 +511,7 @@ export const ExpensesPage: React.FC<ExpensesPageProps> = ({
                     onChange={(e) => setExpPay(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-base sm:text-sm bg-white"
                   >
-                    {Array.from(new Set(['CASH', ...payments.map((pm) => pm.name)])).map((pm) => (
+                    {paymentDropdownOptions.map((pm) => (
                       <option key={pm} value={pm}>
                         {pm}
                       </option>

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { isProtectedPaymentMethod } from '../lib/format';
 import {
   deleteBranchItem,
   deleteCustomerItem,
@@ -168,6 +169,10 @@ export const MasterCrudPage: React.FC<MasterCrudPageProps> = ({
   };
 
   const handleDelete = (item: MasterItem) => {
+    if (storeName === 'payments' && isProtectedPaymentMethod(item.name)) {
+      onNotice('Cash နှင့် Credit သည် Default ငွေပေးချေမှု ဖြစ်သောကြောင့် ဖျက်ခွင့် မရှိပါ', 'warning');
+      return;
+    }
     onConfirm({
       title: 'ဖျက်မည်',
       message: `"${item.name}" ကို ဖျက်မှာ သေချာပါသလား?`,
@@ -176,15 +181,20 @@ export const MasterCrudPage: React.FC<MasterCrudPageProps> = ({
       destructive: true,
       onConfirm: async () => {
         setDialogOpen(false);
-        if (storeName === 'groups') await deleteGroupItem(item.id, session, item.name);
-        else if (storeName === 'units') await deleteUnitItem(item.id, session, item.name);
-        else if (storeName === 'payments') await deletePaymentItem(item.id, session, item.name);
-        else if (storeName === 'customers') await deleteCustomerItem(item.id, session, item.name);
-        else if (storeName === 'suppliers') await deleteSupplierItem(item.id, session, item.name);
-        else if (storeName === 'branches') await deleteBranchItem(item.id);
+        let res: { ok: boolean; message?: string } = { ok: true };
+        if (storeName === 'groups') res = await deleteGroupItem(item.id, session, item.name);
+        else if (storeName === 'units') res = await deleteUnitItem(item.id, session, item.name);
+        else if (storeName === 'payments') res = await deletePaymentItem(item.id, session, item.name);
+        else if (storeName === 'customers') res = await deleteCustomerItem(item.id, session, item.name);
+        else if (storeName === 'suppliers') res = await deleteSupplierItem(item.id, session, item.name);
+        else if (storeName === 'branches') res = await deleteBranchItem(item.id);
 
         await onRefresh();
-        onNotice(`"${item.name}" ကို ဖျက်ပြီးပါပြီ`, 'success');
+        if (res.ok) {
+          onNotice(`"${item.name}" ကို ဖျက်ပြီးပါပြီ`, 'success');
+        } else {
+          onNotice(res.message || 'ဖျက်၍မရပါ', 'error');
+        }
       },
     });
   };
@@ -226,6 +236,7 @@ export const MasterCrudPage: React.FC<MasterCrudPageProps> = ({
           ) : (
             <div className="rounded-2xl border border-slate-200 divide-y divide-slate-100">
               {filtered.map((item) => {
+                const isDefaultPayment = storeName === 'payments' && isProtectedPaymentMethod(item.name);
                 const productCountInGroup =
                   storeName === 'groups'
                     ? products.filter(
@@ -252,22 +263,24 @@ export const MasterCrudPage: React.FC<MasterCrudPageProps> = ({
                         </div>
                       )}
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => openModal(item)}
-                        className="px-3 py-2 sm:py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold border border-amber-200"
-                      >
-                        ပြင်ရန်
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(item)}
-                        className="px-3 py-2 sm:py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold border border-rose-200"
-                      >
-                        🗑️ ဖျက်မည်
-                      </button>
-                    </div>
+                    {!isDefaultPayment && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openModal(item)}
+                          className="px-3 py-2 sm:py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold border border-amber-200"
+                        >
+                          ပြင်ရန်
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(item)}
+                          className="px-3 py-2 sm:py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold border border-rose-200"
+                        >
+                          🗑️ ဖျက်မည်
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
