@@ -572,6 +572,10 @@
               <button type="button" id="devFilterLoggedInBtn" onclick="setDeviceMonitorFilter('logged_in')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-indigo-700">Device ဝင်ထား</button>
               <button type="button" id="devFilterOrphanBtn" onclick="setDeviceMonitorFilter('orphan')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-rose-700">Main Admin မရှိ (<span id="devOrphanCountBadge">0</span>)</button>
             </div>
+            <div class="inline-flex items-center space-x-1 bg-slate-100 p-1 rounded-xl">
+              <button type="button" onclick="expandAllDeviceGroups()" class="px-2.5 py-1 rounded-lg text-[11px] font-bold text-indigo-700 hover:bg-white transition">အားလုံးဖွင့်</button>
+              <button type="button" onclick="collapseAllDeviceGroups()" class="px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-white transition">အားလုံးပိတ်</button>
+            </div>
             <input type="text" id="deviceSearchInput" oninput="renderDevicesView()" placeholder="Main Admin / ဖုန်း / Model ရှာရန်..." class="w-48 sm:w-56 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500">
             <button onclick="fetchUsersAndStats()" class="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-700 text-xs font-bold border border-indigo-200 hover:bg-indigo-100 transition shrink-0">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
@@ -582,8 +586,8 @@
 
         <div id="orphanDevicesSection" class="hidden space-y-3"></div>
 
-        <div id="devicesContainer" class="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3 gap-5">
-          <!-- Rendered dynamically by renderDevicesView() -->
+        <div id="devicesContainer" class="w-full space-y-3">
+          <!-- Rendered dynamically as ExpandList by renderDevicesView() -->
         </div>
       </div>
     </div>
@@ -1511,6 +1515,9 @@
     let allUsers = [];
     let orphanDeviceAccounts = [];
     let deviceMonitorFilter = 'all';
+    const expandedDeviceGroups = new Set();
+    const collapsedDeviceAccounts = new Set();
+    let orphanDevicesExpanded = true;
     let currentFilter = 'all';
     let currentView = 'overview';
     let accountsSubTab = 'list';
@@ -3643,7 +3650,47 @@
       }
     }
 
-    // Render Main-Admin-Grouped Device Monitor View (with Admin / Manager / Cashier tags + Orphan Device Removal)
+    function toggleDeviceGroupExpand(maPhone) {
+      if (expandedDeviceGroups.has(maPhone)) {
+        expandedDeviceGroups.delete(maPhone);
+      } else {
+        expandedDeviceGroups.add(maPhone);
+      }
+      renderDevicesView();
+    }
+
+    function toggleDeviceAccountExpand(accPhone) {
+      if (collapsedDeviceAccounts.has(accPhone)) {
+        collapsedDeviceAccounts.delete(accPhone);
+      } else {
+        collapsedDeviceAccounts.add(accPhone);
+      }
+      renderDevicesView();
+    }
+
+    function toggleOrphanDevicesExpand() {
+      orphanDevicesExpanded = !orphanDevicesExpanded;
+      renderDevicesView();
+    }
+
+    function expandAllDeviceGroups() {
+      for (const u of (allUsers || [])) {
+        if ((u.role || 'ADMIN').toUpperCase() === 'ADMIN') {
+          expandedDeviceGroups.add(u.phone_no);
+        }
+      }
+      collapsedDeviceAccounts.clear();
+      orphanDevicesExpanded = true;
+      renderDevicesView();
+    }
+
+    function collapseAllDeviceGroups() {
+      expandedDeviceGroups.clear();
+      orphanDevicesExpanded = false;
+      renderDevicesView();
+    }
+
+    // Render Main-Admin-Grouped ExpandList Device Monitor View (Admin / Manager / Cashier tags + Orphan Device Removal)
     function renderDevicesView() {
       const container = document.getElementById('devicesContainer');
       const orphanSection = document.getElementById('orphanDevicesSection');
@@ -3712,64 +3759,72 @@
         return `${acc.business_name || ''} ${acc.username || ''} ${acc.phone_no || ''} ${acc.role || ''} ${acc.lastLoginModel || ''} ${detStr}`.toLowerCase().includes(q);
       };
 
-      // Render Orphaned / No-Main-Admin Devices Section
+      // Render Orphaned / No-Main-Admin Devices Section (Collapsible ExpandList)
       if (orphanSection) {
         const filteredOrphans = orphanAccountsList.filter(matchesSearchAccount);
         if (filteredOrphans.length > 0 && deviceMonitorFilter !== 'logged_in') {
+          const isOrphOpen = orphanDevicesExpanded || deviceMonitorFilter === 'orphan' || Boolean(q);
           orphanSection.classList.remove('hidden');
           orphanSection.innerHTML = `
-            <div class="bg-rose-50/80 border border-rose-200 rounded-2xl p-5 space-y-4">
-              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <h3 class="text-sm font-extrabold text-rose-900 flex items-center space-x-2">
-                    <span>Main Admin အကောင့်မရှိဘဲ Login ဝင်ထားသော ဖုန်းများ</span>
-                    <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-600 text-white">${filteredOrphans.length} ခု</span>
-                  </h3>
-                  <p class="text-xs text-rose-700 mt-0.5">Main Admin အကောင့် ပျက်သွားပြီး ကျန်နေသော Manager / Cashier / Session Device များဖြစ်ပါသည်။</p>
+            <div class="bg-rose-50/80 border border-rose-200 rounded-2xl overflow-hidden shadow-sm">
+              <div onclick="toggleOrphanDevicesExpand()" class="cursor-pointer px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-rose-100/50 transition select-none">
+                <div class="flex items-center space-x-3 min-w-0">
+                  <svg class="w-4 h-4 text-rose-700 shrink-0 transition-transform duration-200 ${isOrphOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"></path>
+                  </svg>
+                  <div class="min-w-0">
+                    <h3 class="text-sm font-extrabold text-rose-900 flex flex-wrap items-center gap-2">
+                      <span>Main Admin အကောင့်မရှိဘဲ Login ဝင်ထားသော ဖုန်းများ</span>
+                      <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-600 text-white">${filteredOrphans.length} ခု</span>
+                    </h3>
+                    <p class="text-[11px] text-rose-700 mt-0.5">Main Admin အကောင့် ပျက်သွားပြီး ကျန်နေသော Manager / Cashier / Session Device များဖြစ်ပါသည်။</p>
+                  </div>
                 </div>
-                <button type="button" onclick="handleCleanupAllOrphanDevices()" class="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-sm transition shrink-0">
+                <button type="button" onclick="event.stopPropagation(); handleCleanupAllOrphanDevices()" class="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-sm transition shrink-0">
                   Main Admin မရှိသော ဖုန်းအားလုံး ဖျက်မည်
                 </button>
               </div>
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                ${filteredOrphans.map(o => {
-                  const dets = getAccountDeviceDetailsList(o);
-                  const safePhone = escapeJs(o.phone_no);
-                  const safeName = escapeJs(o.username || o.phone_no);
-                  const rUpper = (o.role || 'ORPHAN').toUpperCase();
-                  const tagText = rUpper === 'MANAGER' ? 'UNLINKED MANAGER' : (rUpper === 'CASHIER' ? 'UNLINKED CASHIER' : 'NO ACCOUNT SESSION');
-                  return `
-                    <div class="bg-white rounded-xl border border-rose-200 p-4 space-y-3 shadow-sm">
-                      <div class="flex items-start justify-between gap-2">
-                        <div class="min-w-0">
-                          <div class="flex flex-wrap items-center gap-1.5">
-                            <span class="font-bold text-slate-900 text-xs">${escapeHtml(o.username || 'Unknown')}</span>
-                            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200">${tagText}</span>
-                          </div>
-                          <div class="font-mono text-xs text-slate-600 mt-0.5">${escapeHtml(o.phone_no)}</div>
-                          ${o.admin_phone ? `<div class="text-[11px] text-rose-600">Old Admin Ref: <span class="font-mono">${escapeHtml(o.admin_phone)}</span> (မရှိတော့ပါ)</div>` : ''}
-                        </div>
-                        <button type="button" onclick="handleDeleteOrphanDeviceAccount('${safePhone}', '${safeName}', ${o.isInUsers ? 'true' : 'false'})" class="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold shrink-0 transition">
-                          ဖျက်မည်
-                        </button>
-                      </div>
-                      <div class="space-y-1.5">
-                        ${dets.length === 0 ? `<div class="text-[11px] text-slate-400 italic">Device ID မရှိသော ကျန်အကောင့်</div>` : dets.map((d, idx) => `
-                          <div class="flex items-center justify-between gap-2 bg-rose-50/50 border border-rose-100 rounded-lg px-2.5 py-1.5 text-[11px]">
-                            <div class="min-w-0">
-                              <div class="font-semibold text-slate-800 truncate">#${idx + 1} · ${escapeHtml(d.model || 'Android Device')}</div>
-                              <div class="font-mono text-[10px] text-slate-500 truncate">${escapeHtml(d.deviceId)} · ${d.lastLoginAt > 0 ? formatDate(d.lastLoginAt) : '-'}</div>
+              ${isOrphOpen ? `
+                <div class="p-4 pt-2 border-t border-rose-200/70 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  ${filteredOrphans.map(o => {
+                    const dets = getAccountDeviceDetailsList(o);
+                    const safePhone = escapeJs(o.phone_no);
+                    const safeName = escapeJs(o.username || o.phone_no);
+                    const rUpper = (o.role || 'ORPHAN').toUpperCase();
+                    const tagText = rUpper === 'MANAGER' ? 'UNLINKED MANAGER' : (rUpper === 'CASHIER' ? 'UNLINKED CASHIER' : 'NO ACCOUNT SESSION');
+                    return `
+                      <div class="bg-white rounded-xl border border-rose-200 p-4 space-y-3 shadow-sm">
+                        <div class="flex items-start justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-bold text-slate-900 text-xs">${escapeHtml(o.username || 'Unknown')}</span>
+                              <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200">${tagText}</span>
                             </div>
-                            <button type="button" onclick="handleRemoveSingleDevice('${safePhone}', '${escapeJs(d.deviceId)}', '${escapeJs(d.model || '')}')" title="ဤစက်ကိုသာ ဖယ်ရှားမည်" class="px-2 py-1 rounded bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-bold shrink-0">
-                              ✕
-                            </button>
+                            <div class="font-mono text-xs text-slate-600 mt-0.5">${escapeHtml(o.phone_no)}</div>
+                            ${o.admin_phone ? `<div class="text-[11px] text-rose-600">Old Admin Ref: <span class="font-mono">${escapeHtml(o.admin_phone)}</span> (မရှိတော့ပါ)</div>` : ''}
                           </div>
-                        `).join('')}
+                          <button type="button" onclick="handleDeleteOrphanDeviceAccount('${safePhone}', '${safeName}', ${o.isInUsers ? 'true' : 'false'})" class="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold shrink-0 transition">
+                            ဖျက်မည်
+                          </button>
+                        </div>
+                        <div class="space-y-1.5">
+                          ${dets.length === 0 ? `<div class="text-[11px] text-slate-400 italic">Device ID မရှိသော ကျန်အကောင့်</div>` : dets.map((d, idx) => `
+                            <div class="flex items-center justify-between gap-2 bg-rose-50/50 border border-rose-100 rounded-lg px-2.5 py-1.5 text-[11px]">
+                              <div class="min-w-0">
+                                <div class="font-semibold text-slate-800 truncate">#${idx + 1} · ${escapeHtml(d.model || 'Android Device')}</div>
+                                <div class="font-mono text-[10px] text-slate-500 truncate">${escapeHtml(d.deviceId)} · ${d.lastLoginAt > 0 ? formatDate(d.lastLoginAt) : '-'}</div>
+                              </div>
+                              <button type="button" onclick="handleRemoveSingleDevice('${safePhone}', '${escapeJs(d.deviceId)}', '${escapeJs(d.model || '')}')" title="ဤစက်ကိုသာ ဖယ်ရှားမည်" class="px-2 py-1 rounded bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-bold shrink-0">
+                                ✕
+                              </button>
+                            </div>
+                          `).join('')}
+                        </div>
                       </div>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
+                    `;
+                  }).join('')}
+                </div>
+              ` : ''}
             </div>
           `;
         } else {
@@ -3780,7 +3835,7 @@
 
       if (deviceMonitorFilter === 'orphan') {
         if (orphanAccountsList.filter(matchesSearchAccount).length === 0) {
-          container.innerHTML = `<div class="col-span-full py-12 text-center text-slate-400 text-sm">Main Admin အကောင့်မရှိဘဲ Login ဝင်ထားသော ဖုန်းမရှိပါ ✓</div>`;
+          container.innerHTML = `<div class="py-12 text-center text-slate-400 text-sm bg-white rounded-2xl border border-slate-200/80">Main Admin အကောင့်မရှိဘဲ Login ဝင်ထားသော ဖုန်းမရှိပါ ✓</div>`;
         } else {
           container.innerHTML = '';
         }
@@ -3798,13 +3853,14 @@
       });
 
       if (groupsArr.length === 0) {
-        container.innerHTML = `<div class="col-span-full py-12 text-center text-slate-400">ကိုက်ညီသော Main Admin / Device မတွေ့ပါ</div>`;
+        container.innerHTML = `<div class="py-12 text-center text-slate-400 bg-white rounded-2xl border border-slate-200/80">ကိုက်ညီသော Main Admin / Device မတွေ့ပါ</div>`;
         return;
       }
 
       container.innerHTML = groupsArr.map(grp => {
         const ma = grp.mainAdmin;
         const safeMaPhone = escapeJs(ma.phone_no);
+        const isGroupExpanded = Boolean(q) || expandedDeviceGroups.has(ma.phone_no);
         const roleOrder = { ADMIN: 0, MANAGER: 1, CASHIER: 2 };
         const sortedAccounts = [...grp.accounts].sort((a, b) => {
           const ra = roleOrder[(a.role || 'ADMIN').toUpperCase()] ?? 9;
@@ -3818,12 +3874,13 @@
         const mgrCount = sortedAccounts.filter(a => (a.role || '').toUpperCase() === 'MANAGER').length;
         const cashierCount = sortedAccounts.filter(a => (a.role || '').toUpperCase() === 'CASHIER').length;
 
-        const accountBlocksHtml = sortedAccounts.map(acc => {
+        const accountBlocksHtml = isGroupExpanded ? sortedAccounts.map(acc => {
           const rUpper = (acc.role || 'ADMIN').toUpperCase();
           const dets = getAccountDeviceDetailsList(acc);
           const devCount = dets.length;
           const maxDevs = acc.maxDevices || 5;
           const safeAccPhone = escapeJs(acc.phone_no);
+          const isAccOpen = Boolean(q) || !collapsedDeviceAccounts.has(acc.phone_no);
 
           let tagHtml = '';
           let blockBorder = 'border-slate-200 bg-slate-50/60';
@@ -3839,15 +3896,18 @@
           }
 
           return `
-            <div class="rounded-xl border ${blockBorder} p-3.5 space-y-2.5">
-              <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="rounded-xl border ${blockBorder} overflow-hidden">
+              <div onclick="toggleDeviceAccountExpand('${safeAccPhone}')" class="cursor-pointer px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 hover:bg-white/60 transition select-none">
                 <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <svg class="w-3.5 h-3.5 text-slate-500 shrink-0 transition-transform duration-150 ${isAccOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"></path>
+                  </svg>
                   ${tagHtml}
                   <span class="font-bold text-slate-900 text-xs">${escapeHtml(acc.username || 'User')}</span>
                   <span class="font-mono text-[11px] text-slate-500">(${escapeHtml(acc.phone_no)})</span>
                   ${rUpper === 'MANAGER' && acc.business_name ? `<span class="text-[11px] text-purple-700 font-semibold">· ${escapeHtml(acc.business_name)}</span>` : ''}
                 </div>
-                <div class="flex items-center space-x-2 shrink-0">
+                <div class="flex items-center space-x-2 shrink-0" onclick="event.stopPropagation()">
                   <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${devCount >= maxDevs ? 'bg-amber-100 text-amber-800' : 'bg-white border border-slate-200 text-slate-700'}">
                     ${devCount} / ${maxDevs} Devices
                   </span>
@@ -3855,61 +3915,73 @@
                 </div>
               </div>
 
-              ${dets.length === 0 ? `
-                <p class="text-[11px] text-slate-400 italic pl-1">Login ဝင်ထားသော Device မရှိသေးပါ</p>
-              ` : `
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  ${dets.map((d, idx) => `
-                    <div class="bg-white border border-slate-200/90 rounded-xl px-3 py-2 text-xs space-y-1">
-                      <div class="flex items-center justify-between gap-2">
-                        <div class="flex items-center space-x-1.5 min-w-0">
-                          <span class="w-5 h-5 rounded-md bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-[10px] shrink-0">#${idx + 1}</span>
-                          <span class="font-bold text-slate-800 truncate">${escapeHtml(d.model || 'Android Device')}</span>
+              ${isAccOpen ? `
+                <div class="px-3.5 pb-3.5 pt-2 border-t border-slate-200/60">
+                  ${dets.length === 0 ? `
+                    <p class="text-[11px] text-slate-400 italic pl-1">Login ဝင်ထားသော Device မရှိသေးပါ</p>
+                  ` : `
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
+                      ${dets.map((d, idx) => `
+                        <div class="bg-white border border-slate-200/90 rounded-xl px-3 py-2 text-xs space-y-1 shadow-xs">
+                          <div class="flex items-center justify-between gap-2">
+                            <div class="flex items-center space-x-1.5 min-w-0">
+                              <span class="w-5 h-5 rounded-md bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-[10px] shrink-0">#${idx + 1}</span>
+                              <span class="font-bold text-slate-800 truncate">${escapeHtml(d.model || 'Android Device')}</span>
+                            </div>
+                            <button type="button" onclick="handleRemoveSingleDevice('${safeAccPhone}', '${escapeJs(d.deviceId)}', '${escapeJs(d.model || '')}')" title="ဤစက်ကို Device စာရင်းမှ ဖျက်မည်" class="px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-600 text-[10px] font-bold border border-rose-200 shrink-0 transition">
+                              ဖျက်
+                            </button>
+                          </div>
+                          <div class="flex items-center justify-between text-[10px] text-slate-500 pl-6 gap-2">
+                            <span class="font-mono truncate" title="${escapeHtml(d.deviceId)}">${escapeHtml(d.deviceId)}</span>
+                            <span class="shrink-0">${d.lastLoginAt > 0 ? formatDate(d.lastLoginAt) : '-'}</span>
+                          </div>
                         </div>
-                        <button type="button" onclick="handleRemoveSingleDevice('${safeAccPhone}', '${escapeJs(d.deviceId)}', '${escapeJs(d.model || '')}')" title="ဤစက်ကို Device စာရင်းမှ ဖျက်မည်" class="px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-600 text-[10px] font-bold border border-rose-200 shrink-0 transition">
-                          ဖျက်
-                        </button>
-                      </div>
-                      <div class="flex items-center justify-between text-[10px] text-slate-500 pl-6 gap-2">
-                        <span class="font-mono truncate" title="${escapeHtml(d.deviceId)}">${escapeHtml(d.deviceId)}</span>
-                        <span class="shrink-0">${d.lastLoginAt > 0 ? formatDate(d.lastLoginAt) : '-'}</span>
-                      </div>
+                      `).join('')}
                     </div>
-                  `).join('')}
+                  `}
                 </div>
-              `}
+              ` : ''}
             </div>
           `;
-        }).join('');
+        }).join('') : '';
 
         return `
-          <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
-            <div class="px-5 py-4 bg-gradient-to-r from-slate-50 to-indigo-50/40 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-3">
-              <div class="flex items-center space-x-3 min-w-0 cursor-pointer" onclick="openAdminDetail('${safeMaPhone}')">
-                <div class="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-sm shrink-0">
+          <div class="bg-white rounded-2xl border ${isGroupExpanded ? 'border-indigo-300 shadow-md' : 'border-slate-200/80 shadow-sm'} overflow-hidden transition">
+            <div onclick="toggleDeviceGroupExpand('${safeMaPhone}')" class="cursor-pointer px-4 sm:px-5 py-3.5 ${isGroupExpanded ? 'bg-gradient-to-r from-indigo-50/70 to-slate-50 border-b border-slate-200/80' : 'hover:bg-slate-50/80'} flex flex-wrap items-center justify-between gap-3 transition select-none">
+              <div class="flex items-center space-x-3 min-w-0 flex-1">
+                <svg class="w-4 h-4 text-slate-500 shrink-0 transition-transform duration-200 ${isGroupExpanded ? 'rotate-90 text-indigo-600' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"></path>
+                </svg>
+                <div class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-sm shrink-0">
                   ${escapeHtml((ma.username || ma.business_name || 'A').charAt(0).toUpperCase())}
                 </div>
-                <div class="min-w-0">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <h4 class="font-extrabold text-slate-900 text-sm truncate hover:text-indigo-700">${escapeHtml(ma.username || 'Main Admin')}</h4>
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <h4 class="font-extrabold text-slate-900 text-sm truncate">${escapeHtml(ma.username || 'Main Admin')}</h4>
                     ${ma.business_name ? `<span class="text-xs font-semibold text-indigo-700 truncate">(${escapeHtml(ma.business_name)})</span>` : ''}
                   </div>
                   <p class="text-xs text-slate-600 font-mono mt-0.5">${escapeHtml(ma.phone_no)}</p>
                 </div>
               </div>
-              <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-                <span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-indigo-600 text-white">
+              <div class="flex flex-wrap items-center gap-1.5 shrink-0" onclick="event.stopPropagation()">
+                <span class="px-2.5 py-1 rounded-full text-[11px] font-bold ${totalGroupDevices > 0 ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'}">
                   Total ${totalGroupDevices} Devices
                 </span>
                 <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white border border-slate-200 text-slate-600">
                   ${adminCount} Admin · ${mgrCount} Mgr · ${cashierCount} Cashier
                 </span>
+                <button type="button" onclick="openAdminDetail('${safeMaPhone}')" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold transition">
+                  အသေးစိတ် →
+                </button>
               </div>
             </div>
 
-            <div class="p-4 space-y-3">
-              ${accountBlocksHtml}
-            </div>
+            ${isGroupExpanded ? `
+              <div class="p-3.5 sm:p-4 space-y-2.5 bg-slate-50/40">
+                ${accountBlocksHtml}
+              </div>
+            ` : ''}
           </div>
         `;
       }).join('');
