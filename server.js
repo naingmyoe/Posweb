@@ -845,7 +845,14 @@ async function getTrialEnabledSetting(dbClient = pool) {
 async function getTelegramSettings(dbClient = pool) {
   try {
     const { rows } = await dbClient.query(
-      `SELECT key, value FROM app_settings WHERE key IN ('telegram_bot_token', 'telegram_chat_id', 'telegram_backup_interval_days', 'telegram_backup_last_run')`
+      `SELECT key, value FROM app_settings WHERE key IN (
+        'telegram_bot_token',
+        'telegram_chat_id',
+        'telegram_backup_interval_days',
+        'telegram_backup_last_run',
+        'telegram_backup_pending_day',
+        'telegram_backup_pending_file'
+      )`
     );
     const map = {};
     for (const r of rows) map[r.key] = r.value;
@@ -853,11 +860,42 @@ async function getTelegramSettings(dbClient = pool) {
       telegramBotToken: map.telegram_bot_token || '',
       telegramChatId: map.telegram_chat_id || '',
       telegramBackupIntervalDays: Number(map.telegram_backup_interval_days) || 7,
-      telegramBackupLastRun: Number(map.telegram_backup_last_run) || 0
+      telegramBackupLastRun: Number(map.telegram_backup_last_run) || 0,
+      telegramBackupPendingDay: Number(map.telegram_backup_pending_day) || 0,
+      telegramBackupPendingFile: String(map.telegram_backup_pending_file || '').trim()
     };
   } catch (_) {
-    return { telegramBotToken: '', telegramChatId: '', telegramBackupIntervalDays: 7, telegramBackupLastRun: 0 };
+    return {
+      telegramBotToken: '',
+      telegramChatId: '',
+      telegramBackupIntervalDays: 7,
+      telegramBackupLastRun: 0,
+      telegramBackupPendingDay: 0,
+      telegramBackupPendingFile: ''
+    };
   }
+}
+
+const MMT_OFFSET_MS = (6 * 60 + 30) * 60 * 1000;
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+
+function getMyanmarTimeParts(ms = Date.now()) {
+  const mmt = new Date(ms + MMT_OFFSET_MS);
+  const year = mmt.getUTCFullYear();
+  const month = String(mmt.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(mmt.getUTCDate()).padStart(2, '0');
+  const hourNum = mmt.getUTCHours();
+  const minuteNum = mmt.getUTCMinutes();
+  const hour = String(hourNum).padStart(2, '0');
+  const minute = String(minuteNum).padStart(2, '0');
+  const second = String(mmt.getUTCSeconds()).padStart(2, '0');
+  return {
+    hour: hourNum,
+    minute: minuteNum,
+    dayNumber: Math.floor((ms + MMT_OFFSET_MS) / (24 * 60 * 60 * 1000)),
+    formatted: `${year}-${month}-${day} ${hour}:${minute}:${second} MMT`,
+    fileStamp: `${year}-${month}-${day}_${hour}-${minute}-${second}_MMT`
+  };
 }
 
 function cleanupOldBackups() {
@@ -866,13 +904,12 @@ function cleanupOldBackups() {
     if (!fs.existsSync(backupDir)) return;
     const files = fs.readdirSync(backupDir);
     const now = Date.now();
-    const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
     for (const f of files) {
       if (f.endsWith('.json.gz') || f.endsWith('.json')) {
         const fp = path.join(backupDir, f);
         try {
           const stat = fs.statSync(fp);
-          if (now - stat.mtimeMs > THREE_DAYS_MS) {
+          if (now - stat.mtimeMs >= THREE_DAYS_MS) {
             fs.unlinkSync(fp);
             console.log(`[CLEANUP] Deleted expired backup file older than 3 days: ${f}`);
           }
@@ -892,17 +929,17 @@ async function getSupportContactSettings(dbClient = pool) {
     const map = {};
     for (const r of rows) map[r.key] = r.value;
     return {
-      supportPhone: map.support_phone || '09660983760',
-      supportViber: map.support_viber || '+959660983760',
-      supportTelegram: map.support_telegram || 'https://t.me/unpossupport',
-      supportMessenger: map.support_messenger || 'https://m.me/unpos'
+      supportPhone: (map.support_phone || '').trim() || '09660983760',
+      supportViber: (map.support_viber || '').trim() || '+959660983760',
+      supportTelegram: (map.support_telegram || '').trim() || 'https://t.me/unpatchpos',
+      supportMessenger: (map.support_messenger || '').trim() || 'https://m.me/mobilefirmwarepaid'
     };
   } catch (_) {
     return {
       supportPhone: '09660983760',
       supportViber: '+959660983760',
-      supportTelegram: 'https://t.me/unpossupport',
-      supportMessenger: 'https://m.me/unpos'
+      supportTelegram: 'https://t.me/unpatchpos',
+      supportMessenger: 'https://m.me/mobilefirmwarepaid'
     };
   }
 }
@@ -967,21 +1004,41 @@ async function generateFullBackupPayload() {
   };
 }
 
-async function sendBackupToTelegram(botToken, chatId, customCaption = '') {
-  const payload = await generateFullBackupPayload();
-  const jsonStr = JSON.stringify(payload, null, 2);
-  const gzBuf = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'));
+async function sendBackupToTelegram(botToken, chatId, customCaption = '', existingFileName = '') {
+  const mmt = getMyanmarTimeParts();
+  const backupDir = path.join(__dirname, 'backups');
+  let filename = '';
+  let filePath = '';
+  let gzBuf = null;
 
-  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-  const filename = `unpos-auto-backup-${stamp}.json.gz`;
+  const cleanExisting = path.basename(String(existingFileName || '').trim());
+  if (cleanExisting && (cleanExisting.endsWith('.json.gz') || cleanExisting.endsWith('.json'))) {
+    const candidatePath = path.join(backupDir, cleanExisting);
+    if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+      try {
+        gzBuf = fs.readFileSync(candidatePath);
+        filename = cleanExisting;
+        filePath = candidatePath;
+      } catch (_) {
+        gzBuf = null;
+      }
+    }
+  }
 
-  try {
-    const backupDir = path.join(__dirname, 'backups');
-    fs.mkdirSync(backupDir, { recursive: true });
-    fs.writeFileSync(path.join(backupDir, filename), gzBuf);
-    cleanupOldBackups();
-  } catch (err) {
-    console.warn('[BACKUP SAVE/CLEANUP ERROR]', err.message);
+  if (!gzBuf) {
+    const payload = await generateFullBackupPayload();
+    const jsonStr = JSON.stringify(payload, null, 2);
+    gzBuf = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'));
+    filename = `unpos-auto-backup-${mmt.fileStamp}.json.gz`;
+    filePath = path.join(backupDir, filename);
+
+    try {
+      fs.mkdirSync(backupDir, { recursive: true });
+      fs.writeFileSync(filePath, gzBuf);
+      cleanupOldBackups();
+    } catch (err) {
+      console.warn('[BACKUP SAVE/CLEANUP ERROR]', err.message);
+    }
   }
 
   const boundary = '----WebKitFormBoundary' + crypto.randomBytes(16).toString('hex');
@@ -989,7 +1046,7 @@ async function sendBackupToTelegram(botToken, chatId, customCaption = '') {
     `--${boundary}\r\n` +
     `Content-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n` +
     `--${boundary}\r\n` +
-    `Content-Disposition: form-data; name="caption"\r\n\r\n${customCaption || '📦 UN POS Automated Database Backup (.json.gz)'}\r\n` +
+    `Content-Disposition: form-data; name="caption"\r\n\r\n${customCaption || `📦 UN POS Automated Database Backup (.json.gz)\n📅 ${mmt.formatted}`}\r\n` +
     `--${boundary}\r\n` +
     `Content-Disposition: form-data; name="document"; filename="${filename}"\r\n` +
     `Content-Type: application/gzip\r\n\r\n`,
@@ -998,19 +1055,32 @@ async function sendBackupToTelegram(botToken, chatId, customCaption = '') {
   const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
   const bodyBuf = Buffer.concat([header, gzBuf, footer]);
 
-  const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': `multipart/form-data; boundary=${boundary}`,
-      'Content-Length': bodyBuf.length
-    },
-    body: bodyBuf
-  });
-  const tgData = await tgRes.json().catch(() => ({}));
-  if (!tgRes.ok || !tgData.ok) {
-    throw new Error(tgData.description || 'Telegram API error');
+  try {
+    const fetchOptions = {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        'Content-Length': bodyBuf.length
+      },
+      body: bodyBuf
+    };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      fetchOptions.signal = AbortSignal.timeout(90 * 1000);
+    }
+    const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, fetchOptions);
+    const tgData = await tgRes.json().catch(() => ({}));
+    if (!tgRes.ok || !tgData.ok) {
+      const err = new Error(tgData.description || `Telegram API error (${tgRes.status})`);
+      err.backupFileName = filename;
+      throw err;
+    }
+    return { ok: true, filename, filePath };
+  } catch (err) {
+    if (!err.backupFileName) {
+      err.backupFileName = filename;
+    }
+    throw err;
   }
-  return true;
 }
 
 async function evaluateUserAccess(dbClient, u, clientDeviceId, phoneModel = '', isLoginEvent = false) {
@@ -2188,15 +2258,21 @@ const server = http.createServer(async (req, res) => {
             });
           }
 
+          const sc = await getSupportContactSettings(pool);
+
           if (!isAuthenticatedForUser) {
-            // Unauthenticated callers (such as Pending approval polling without a token) only receive non-PII status
+            // Unauthenticated callers (such as Pending approval polling without a token) only receive non-PII status & public support contacts
             return sendJson(res, 200, {
               success: false,
               status: evalResult.status,
               authRequired: true,
               message: evalResult.status === 'on'
                 ? 'အကောင့်ဖွင့်ထားပြီးဖြစ်ပါသည်၊ ကျေးဇူးပြု၍ Login ဝင်ပါ'
-                : evalResult.message
+                : evalResult.message,
+              supportPhone: sc.supportPhone,
+              supportViber: sc.supportViber,
+              supportTelegram: sc.supportTelegram,
+              supportMessenger: sc.supportMessenger
             });
           }
 
@@ -2207,7 +2283,6 @@ const server = http.createServer(async (req, res) => {
             ).catch(() => {});
           }
 
-          const sc = await getSupportContactSettings(pool);
           return sendJson(res, 200, {
             success: evalResult.allowed,
             status: evalResult.status,
@@ -2246,11 +2321,28 @@ const server = http.createServer(async (req, res) => {
       }
 
       await pool.query('SELECT 1');
+      const sc = await getSupportContactSettings(pool);
       return sendJson(res, 200, {
         success: true,
         status: 'on',
         message: 'UN POS Server is running online (PostgreSQL Direct)',
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        supportPhone: sc.supportPhone,
+        supportViber: sc.supportViber,
+        supportTelegram: sc.supportTelegram,
+        supportMessenger: sc.supportMessenger
+      });
+    }
+
+    // 1a. Public Support Contacts (GET /api/support-contacts)
+    if (pathname === '/api/support-contacts' && method === 'GET') {
+      const sc = await getSupportContactSettings(pool);
+      return sendJson(res, 200, {
+        success: true,
+        supportPhone: sc.supportPhone,
+        supportViber: sc.supportViber,
+        supportTelegram: sc.supportTelegram,
+        supportMessenger: sc.supportMessenger
       });
     }
 
@@ -2407,6 +2499,7 @@ const server = http.createServer(async (req, res) => {
             : (trialEnabled
                 ? 'အကောင့် အောင်မြင်စွာ ပြုလုပ်ပြီးပါပြီ (၇ ရက် အခမဲ့ စမ်းသပ်ခွင့် ရရှိပါသည်)'
                 : 'အကောင့်ဖွင့်ပြီးပါပြီ။ Admin မှ ခွင့်ပြုချက်ပေးပြီးမှသာ အသုံးပြုနိုင်ပါမည်'));
+      const sc = await getSupportContactSettings(pool);
       return sendJson(res, 200, {
         success: true,
         message: regMsg,
@@ -2422,6 +2515,10 @@ const server = http.createServer(async (req, res) => {
         lastLoginAt: now,
         lastLoginModel: cleanModel,
         lastLoginDevice: deviceId || '',
+        supportPhone: sc.supportPhone,
+        supportViber: sc.supportViber,
+        supportTelegram: sc.supportTelegram,
+        supportMessenger: sc.supportMessenger,
         user: rows[0]
       });
     }
@@ -3074,6 +3171,7 @@ const server = http.createServer(async (req, res) => {
 
       const cleanModel = String(phoneModel || '').trim().slice(0, 80);
       const evalResult = await evaluateUserAccess(pool, user, deviceId, cleanModel, true);
+      const sc = await getSupportContactSettings(pool);
       if (!evalResult.allowed) {
         return sendJson(res, 200, {
           success: false,
@@ -3084,6 +3182,10 @@ const server = http.createServer(async (req, res) => {
           deviceCount: evalResult.deviceCount,
           maxDevices: evalResult.maxDevices,
           deviceDetails: evalResult.deviceDetails,
+          supportPhone: sc.supportPhone,
+          supportViber: sc.supportViber,
+          supportTelegram: sc.supportTelegram,
+          supportMessenger: sc.supportMessenger,
           user: {
             phoneNo: user.phone_no,
             username: user.username,
@@ -3113,6 +3215,10 @@ const server = http.createServer(async (req, res) => {
         lastLoginAt: Number(user.last_login_at) || Date.now(),
         lastLoginModel: user.last_login_model || cleanModel,
         lastLoginDevice: user.last_login_device || deviceId || '',
+        supportPhone: sc.supportPhone,
+        supportViber: sc.supportViber,
+        supportTelegram: sc.supportTelegram,
+        supportMessenger: sc.supportMessenger,
         user: {
           phoneNo: user.phone_no,
           username: user.username,
@@ -3436,6 +3542,7 @@ const server = http.createServer(async (req, res) => {
         telegramChatId: tg.telegramChatId,
         telegramBackupIntervalDays: tg.telegramBackupIntervalDays,
         telegramBackupLastRun: tg.telegramBackupLastRun,
+        telegramBackupPendingRetry: tg.telegramBackupPendingDay > 0,
         supportPhone: sc.supportPhone,
         supportViber: sc.supportViber,
         supportTelegram: sc.supportTelegram,
@@ -3448,27 +3555,37 @@ const server = http.createServer(async (req, res) => {
       if (!adminAuth) return;
 
       const body = await parseJsonBody(req);
-      const trialEnabled = Boolean(body.trialEnabled);
-      const botToken = String(body.telegramBotToken || '').trim();
-      const chatId = String(body.telegramChatId || '').trim();
-      const intervalDays = Math.max(1, parseInt(body.telegramBackupIntervalDays || '7', 10));
-      const supportPhone = String(body.supportPhone || '09660983760').trim();
-      const supportViber = String(body.supportViber || '+959660983760').trim();
-      const supportTelegram = String(body.supportTelegram || 'https://t.me/unpossupport').trim();
-      const supportMessenger = String(body.supportMessenger || 'https://m.me/unpos').trim();
-
+      const hasOwn = (k) => body && typeof body === 'object' && Object.prototype.hasOwnProperty.call(body, k);
       const now = Date.now();
-      const queries = [
-        ['trial_enabled', trialEnabled ? 'true' : 'false'],
-        ['telegram_bot_token', botToken],
-        ['telegram_chat_id', chatId],
-        ['telegram_backup_interval_days', String(intervalDays)],
-        ['support_phone', supportPhone],
-        ['support_viber', supportViber],
-        ['support_telegram', supportTelegram],
-        ['support_messenger', supportMessenger]
-      ];
-      for (const [k, v] of queries) {
+      const updates = [];
+
+      if (hasOwn('trialEnabled')) {
+        updates.push(['trial_enabled', Boolean(body.trialEnabled) ? 'true' : 'false']);
+      }
+      if (hasOwn('telegramBotToken')) {
+        updates.push(['telegram_bot_token', String(body.telegramBotToken || '').trim()]);
+      }
+      if (hasOwn('telegramChatId')) {
+        updates.push(['telegram_chat_id', String(body.telegramChatId || '').trim()]);
+      }
+      if (hasOwn('telegramBackupIntervalDays')) {
+        const parsedInterval = Math.max(1, parseInt(body.telegramBackupIntervalDays || '7', 10) || 7);
+        updates.push(['telegram_backup_interval_days', String(parsedInterval)]);
+      }
+      if (hasOwn('supportPhone')) {
+        updates.push(['support_phone', String(body.supportPhone || '').trim() || '09660983760']);
+      }
+      if (hasOwn('supportViber')) {
+        updates.push(['support_viber', String(body.supportViber || '').trim() || '+959660983760']);
+      }
+      if (hasOwn('supportTelegram')) {
+        updates.push(['support_telegram', String(body.supportTelegram || '').trim() || 'https://t.me/unpatchpos']);
+      }
+      if (hasOwn('supportMessenger')) {
+        updates.push(['support_messenger', String(body.supportMessenger || '').trim() || 'https://m.me/mobilefirmwarepaid']);
+      }
+
+      for (const [k, v] of updates) {
         await pool.query(
           `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, $3)
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
@@ -3476,17 +3593,24 @@ const server = http.createServer(async (req, res) => {
         );
       }
 
-      console.log(`[ADMIN SETTINGS] Updated successfully`);
+      const [trialEnabled, tg, sc] = await Promise.all([
+        getTrialEnabledSetting(pool),
+        getTelegramSettings(pool),
+        getSupportContactSettings(pool)
+      ]);
+
+      console.log(`[ADMIN SETTINGS] Updated successfully (${updates.map(([k]) => k).join(', ')})`);
       return sendJson(res, 200, {
         success: true,
         trialEnabled,
-        telegramBotToken: botToken,
-        telegramChatId: chatId,
-        telegramBackupIntervalDays: intervalDays,
-        supportPhone,
-        supportViber,
-        supportTelegram,
-        supportMessenger,
+        telegramBotToken: tg.telegramBotToken,
+        telegramChatId: tg.telegramChatId,
+        telegramBackupIntervalDays: tg.telegramBackupIntervalDays,
+        telegramBackupLastRun: tg.telegramBackupLastRun,
+        supportPhone: sc.supportPhone,
+        supportViber: sc.supportViber,
+        supportTelegram: sc.supportTelegram,
+        supportMessenger: sc.supportMessenger,
         message: 'ဆက်တင်များကို အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ'
       });
     }
@@ -3504,10 +3628,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       try {
+        const mmt = getMyanmarTimeParts();
         await sendBackupToTelegram(
           botToken,
           chatId,
-          `🧪 UN POS Test Backup (.json.gz)\n✨ Successfully connected and sent at ${new Date().toISOString().slice(0, 19).replace('T', ' ')}`
+          `🧪 UN POS Test Backup (.json.gz)\n✨ Successfully connected & saved on VPS (3-day retention)\n📅 Date: ${mmt.formatted}`
         );
         return sendJson(res, 200, { success: true, message: 'Telegram သို့ Test Backup ဖိုင် (.json.gz) အောင်မြင်စွာ ပို့ပြီးပါပြီ!' });
       } catch (err) {
@@ -6919,37 +7044,101 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// Telegram Auto Backup Scheduler (checks every 60 seconds for 02:00 AM trigger)
-setInterval(async () => {
+// Telegram Auto Backup Scheduler (checks every 60 seconds for 02:00 AM MMT + automatic retry/catch-up if offline)
+let isAutoBackupRunning = false;
+let lastCleanupCheckAt = 0;
+let lastBackupAttemptAt = 0;
+const BACKUP_RETRY_COOLDOWN_MS = 2 * 60 * 1000;
+
+async function setAppSettingValue(key, value, timestampMs = Date.now()) {
+  await pool.query(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, $3)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+    [key, String(value ?? ''), timestampMs]
+  );
+}
+
+async function runScheduledBackupCheck() {
+  const nowMs = Date.now();
+  if (nowMs - lastCleanupCheckAt >= 60 * 60 * 1000) {
+    lastCleanupCheckAt = nowMs;
+    cleanupOldBackups();
+  }
+
+  if (isAutoBackupRunning) return;
   try {
+    const mmt = getMyanmarTimeParts(nowMs);
     const tg = await getTelegramSettings(pool);
     if (!tg.telegramBotToken || !tg.telegramChatId) return;
 
-    const now = new Date();
-    if (now.getHours() === 2 && now.getMinutes() <= 1) {
-      const daysElapsed = (now.getTime() - tg.telegramBackupLastRun) / (1000 * 60 * 60 * 24);
-      if (tg.telegramBackupLastRun === 0 || daysElapsed >= tg.telegramBackupIntervalDays) {
-        console.log(`[TELEGRAM CRON] Starting scheduled automated database backup at 02:00 AM...`);
-        await sendBackupToTelegram(
-          tg.telegramBotToken,
-          tg.telegramChatId,
-          `🤖 UN POS Automated Database Backup (.json.gz)\n📅 Date: ${now.toISOString().slice(0, 19).replace('T', ' ')}\n⚙️ Schedule: Every ${tg.telegramBackupIntervalDays} day(s) at 02:00 AM`
-        );
-        await pool.query(
-          `INSERT INTO app_settings (key, value, updated_at) VALUES ('telegram_backup_last_run', $1, $2)
-           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-          [String(now.getTime()), now.getTime()]
-        );
-        console.log(`[TELEGRAM CRON] Automated backup successfully sent to Telegram chat ${tg.telegramChatId}!`);
+    const lastRunMmtDay = tg.telegramBackupLastRun > 0
+      ? getMyanmarTimeParts(tg.telegramBackupLastRun).dayNumber
+      : 0;
+    const daysSinceLastRun = tg.telegramBackupLastRun === 0
+      ? Infinity
+      : (mmt.dayNumber - lastRunMmtDay);
+
+    const isScheduledWindowNow = (mmt.hour === 2) && (daysSinceLastRun >= tg.telegramBackupIntervalDays);
+    const hasPendingRetry = (tg.telegramBackupPendingDay > 0) && (lastRunMmtDay < tg.telegramBackupPendingDay || daysSinceLastRun >= tg.telegramBackupIntervalDays);
+    const hasMissedEarlierToday = (tg.telegramBackupLastRun > 0) && (mmt.hour >= 2) && (daysSinceLastRun >= tg.telegramBackupIntervalDays);
+
+    if (!isScheduledWindowNow && !hasPendingRetry && !hasMissedEarlierToday) {
+      return;
+    }
+
+    // Throttle retries to every 2 minutes when recovering from a dropped connection
+    if (lastBackupAttemptAt > 0 && (nowMs - lastBackupAttemptAt) < BACKUP_RETRY_COOLDOWN_MS) {
+      return;
+    }
+
+    isAutoBackupRunning = true;
+    lastBackupAttemptAt = nowMs;
+
+    const activePendingDay = tg.telegramBackupPendingDay > 0 ? tg.telegramBackupPendingDay : mmt.dayNumber;
+    if (tg.telegramBackupPendingDay !== activePendingDay) {
+      await setAppSettingValue('telegram_backup_pending_day', activePendingDay, nowMs).catch(() => {});
+    }
+
+    const isRetryRun = hasPendingRetry || (mmt.hour > 2);
+    console.log(`[TELEGRAM CRON] ${isRetryRun ? 'Retrying/catching up' : 'Starting scheduled'} database backup at ${mmt.formatted}...`);
+
+    try {
+      const caption = isRetryRun
+        ? `🤖 UN POS Automated Database Backup (.json.gz)\n🔄 Auto-Retry / Catch-Up Sent: ${mmt.formatted}\n⚙️ Schedule: Every ${tg.telegramBackupIntervalDays} day(s) at 02:00 AM MMT\n🗑️ VPS retention: 3 days`
+        : `🤖 UN POS Automated Database Backup (.json.gz)\n📅 Date: ${mmt.formatted}\n⚙️ Schedule: Every ${tg.telegramBackupIntervalDays} day(s) at 02:00 AM MMT\n🗑️ VPS retention: 3 days`;
+
+      await sendBackupToTelegram(
+        tg.telegramBotToken,
+        tg.telegramChatId,
+        caption,
+        tg.telegramBackupPendingFile
+      );
+
+      await setAppSettingValue('telegram_backup_last_run', nowMs, nowMs);
+      await setAppSettingValue('telegram_backup_pending_day', '', nowMs);
+      await setAppSettingValue('telegram_backup_pending_file', '', nowMs);
+      console.log(`[TELEGRAM CRON] Automated backup successfully sent to Telegram chat ${tg.telegramChatId} at ${mmt.formatted}!`);
+    } catch (sendErr) {
+      if (sendErr && sendErr.backupFileName) {
+        await setAppSettingValue('telegram_backup_pending_file', sendErr.backupFileName, nowMs).catch(() => {});
       }
+      console.error(`[TELEGRAM CRON RETRY SCHEDULED] Backup send failed (${sendErr.message}). Will retry automatically every 2 minutes.`);
     }
   } catch (err) {
     console.error('[TELEGRAM CRON ERROR]', err.message);
+  } finally {
+    isAutoBackupRunning = false;
   }
-}, 60 * 1000).unref();
+}
+
+setInterval(runScheduledBackupCheck, 60 * 1000).unref();
 
 initDatabase()
   .then(() => {
+    cleanupOldBackups();
+    lastCleanupCheckAt = Date.now();
+    // Catch up immediately on startup if a 02:00 AM MMT backup was missed/pending due to outage or restart
+    setTimeout(runScheduledBackupCheck, 15 * 1000).unref();
     server.listen(PORT, '0.0.0.0', () => {
       console.log(`====================================================`);
       console.log(`  UN POS Backend Server is running!`);
