@@ -1,4 +1,4 @@
-/**
+/**unpos
  * UN POS Backend Server for VPS (Linux / Ubuntu / Debian / Windows)
  * Direct PostgreSQL Database Storage (NO .json files, NO in-memory database cache!)
  *
@@ -798,6 +798,50 @@ async function resolveTenantPhone(dbClient, phone) {
     return u.admin_phone;
   }
   return u.phone_no;
+}
+
+async function getAccountHierarchySnapshot(dbClient = pool) {
+  const { rows: allUsers } = await dbClient.query(
+    `SELECT phone_no, username, business_name, role, admin_phone, status FROM users`
+  );
+  const userByPhone = new Map();
+  for (const u of allUsers) {
+    userByPhone.set(u.phone_no, u);
+  }
+
+  function resolveRootMainAdmin(phone) {
+    const cleanPhone = String(phone || '').trim();
+    if (!cleanPhone) return null;
+    let cur = userByPhone.get(cleanPhone);
+    const visited = new Set();
+    while (cur && !visited.has(cur.phone_no)) {
+      visited.add(cur.phone_no);
+      const role = String(cur.role || 'ADMIN').toUpperCase();
+      if (role === 'ADMIN') return cur;
+      if (!cur.admin_phone) return null;
+      cur = userByPhone.get(cur.admin_phone);
+    }
+    return null;
+  }
+
+  const validPhonesSet = new Set();
+  const rootAdminByPhone = new Map();
+  for (const u of allUsers) {
+    const root = resolveRootMainAdmin(u.phone_no);
+    rootAdminByPhone.set(u.phone_no, root);
+    if (root) {
+      validPhonesSet.add(u.phone_no);
+    }
+  }
+
+  return {
+    allUsers,
+    userByPhone,
+    validPhonesSet,
+    validPhonesList: Array.from(validPhonesSet),
+    resolveRootMainAdmin,
+    rootAdminByPhone
+  };
 }
 
 function normalizeDeviceDetails(rawDetails, legacyDevices, legacyDeviceId, fallbackTime = 0) {
@@ -3646,32 +3690,64 @@ const server = http.createServer(async (req, res) => {
       if (!adminAuth) return;
 
       const now = Date.now();
-      const { rows } = await pool.query(`
-        SELECT u.*,
-               COALESCE(vc.cnt, 0) AS vouchers_count,
-               COALESCE(pc.cnt, 0) AS products_count,
-               COALESCE(cc.cnt, 0) AS cashiers_count,
-               COALESCE(mc.cnt, 0) AS managers_count
-        FROM users u
-        LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_vouchers GROUP BY user_phone) vc
-          ON vc.user_phone = u.phone_no
-        LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products GROUP BY user_phone) pc
-          ON pc.user_phone = u.phone_no
-        LEFT JOIN (SELECT admin_phone, COUNT(*)::int AS cnt FROM users WHERE role = 'CASHIER' AND admin_phone <> '' GROUP BY admin_phone) cc
-          ON cc.admin_phone = u.phone_no
-        LEFT JOIN (SELECT admin_phone, COUNT(*)::int AS cnt FROM users WHERE role = 'MANAGER' AND admin_phone <> '' GROUP BY admin_phone) mc
-          ON mc.admin_phone = u.phone_no
-        ORDER BY u.created_at DESC
-      `);
+      const [usersRes, sessionsRes, hierarchy] = await Promise.all([
+        pool.query(`
+          SELECT u.*,
+                 COALESCE(vc.cnt, 0) AS vouchers_count,
+                 COALESCE(pc.cnt, 0) AS products_count,
+                 COALESCE(cc.cnt, 0) AS cashiers_count,
+                 COALESCE(mc.cnt, 0) AS managers_count
+          FROM users u
+          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_vouchers GROUP BY user_phone) vc
+            ON vc.user_phone = u.phone_no
+          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products GROUP BY user_phone) pc
+            ON pc.user_phone = u.phone_no
+          LEFT JOIN (SELECT admin_phone, COUNT(*)::int AS cnt FROM users WHERE role = 'CASHIER' AND admin_phone <> '' GROUP BY admin_phone) cc
+            ON cc.admin_phone = u.phone_no
+          LEFT JOIN (SELECT admin_phone, COUNT(*)::int AS cnt FROM users WHERE role = 'MANAGER' AND admin_phone <> '' GROUP BY admin_phone) mc
+            ON mc.admin_phone = u.phone_no
+          ORDER BY u.created_at DESC
+        `),
+        pool.query(
+          `SELECT phone_no, device_id, phone_model, created_at, expires_at, last_used_at
+           FROM user_sessions
+           ORDER BY last_used_at DESC`
+        ),
+        getAccountHierarchySnapshot(pool)
+      ]);
 
-      const usersList = rows.map(u => {
-        const devices = Array.isArray(u.devices) ? u.devices : (u.device_id ? [u.device_id] : []);
+      const sessionsByPhone = new Map();
+      for (const s of sessionsRes.rows) {
+        if (!s.phone_no) continue;
+        if (!sessionsByPhone.has(s.phone_no)) {
+          sessionsByPhone.set(s.phone_no, []);
+        }
+        sessionsByPhone.get(s.phone_no).push(s);
+      }
+
+      const usersList = usersRes.rows.map(u => {
+        const devices = Array.isArray(u.devices) ? [...u.devices] : (u.device_id ? [u.device_id] : []);
         const deviceDetails = normalizeDeviceDetails(u.device_details, devices, u.device_id, Number(u.last_login_at) || Number(u.created_at) || 0);
-        const devCount = devices.length;
+        const sessList = sessionsByPhone.get(u.phone_no) || [];
+        for (const s of sessList) {
+          const sDevId = String(s.device_id || '').trim();
+          if (sDevId && !deviceDetails.some(d => d.deviceId === sDevId)) {
+            if (!devices.includes(sDevId)) devices.push(sDevId);
+            deviceDetails.push({
+              deviceId: sDevId,
+              model: s.phone_model || 'Android Device',
+              firstLoginAt: Number(s.created_at) || 0,
+              lastLoginAt: Number(s.last_used_at) || Number(s.created_at) || 0,
+              lastSeenAt: Number(s.last_used_at) || Number(s.created_at) || 0
+            });
+          }
+        }
+        const devCount = Math.max(devices.length, deviceDetails.length);
         const expiresAt = Number(u.expires_at) || (u.created_at ? Number(u.created_at) + SEVEN_DAYS_MS : now + SEVEN_DAYS_MS);
         const daysLeft = Math.ceil((expiresAt - now) / (24 * 60 * 60 * 1000));
         const isExpired = now > expiresAt;
         const currentStatus = isExpired ? 'expired' : (u.status || 'on');
+        const rootAdmin = hierarchy.rootAdminByPhone.get(u.phone_no) || null;
 
         return {
           phone_no: u.phone_no,
@@ -3682,9 +3758,14 @@ const server = http.createServer(async (req, res) => {
           role: u.role || 'ADMIN',
           join_code: u.join_code || '',
           admin_phone: u.admin_phone || '',
+          hasMainAdmin: Boolean(rootAdmin),
+          rootAdminPhone: rootAdmin ? rootAdmin.phone_no : '',
+          rootAdminName: rootAdmin ? (rootAdmin.username || 'Main Admin') : '',
+          rootAdminShop: rootAdmin ? (rootAdmin.business_name || '') : '',
           hasPassword: Boolean(u.password_hash),
           devices,
           deviceDetails,
+          activeSessionsCount: sessList.filter(s => Number(s.expires_at) > now).length,
           lastLoginAt: Number(u.last_login_at) || 0,
           lastLoginDevice: u.last_login_device || '',
           lastLoginModel: u.last_login_model || '',
@@ -3703,10 +3784,55 @@ const server = http.createServer(async (req, res) => {
         };
       });
 
+      const orphanDeviceAccounts = [];
+      for (const [phone, sessList] of sessionsByPhone.entries()) {
+        if (hierarchy.userByPhone.has(phone)) continue;
+        const devMap = new Map();
+        let lastLoginAt = 0;
+        let lastModel = '';
+        for (const s of sessList) {
+          const dId = String(s.device_id || '').trim() || `session-${Number(s.created_at) || 0}`;
+          const ts = Number(s.last_used_at) || Number(s.created_at) || 0;
+          if (ts > lastLoginAt) {
+            lastLoginAt = ts;
+            lastModel = s.phone_model || '';
+          }
+          if (!devMap.has(dId)) {
+            devMap.set(dId, {
+              deviceId: dId,
+              model: s.phone_model || 'Android Device',
+              firstLoginAt: Number(s.created_at) || 0,
+              lastLoginAt: ts,
+              lastSeenAt: ts
+            });
+          }
+        }
+        const deviceDetails = Array.from(devMap.values());
+        orphanDeviceAccounts.push({
+          phone_no: phone,
+          username: 'အကောင့်မရှိတော့ပါ (Session Only)',
+          business_name: '',
+          role: 'ORPHAN_SESSION',
+          admin_phone: '',
+          hasMainAdmin: false,
+          rootAdminPhone: '',
+          rootAdminName: '',
+          rootAdminShop: '',
+          devices: deviceDetails.map(d => d.deviceId),
+          deviceDetails,
+          deviceCount: deviceDetails.length,
+          maxDevices: 5,
+          lastLoginAt,
+          lastLoginModel: lastModel,
+          isSessionOnly: true
+        });
+      }
+
       return sendJson(res, 200, {
         success: true,
         total: usersList.length,
-        users: usersList
+        users: usersList,
+        orphanDeviceAccounts
       });
     }
 
@@ -3789,6 +3915,25 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      if (action === 'remove_device' && body.deviceId) {
+        const targetDevId = String(body.deviceId).trim();
+        const curDevices = Array.isArray(user.devices) ? [...user.devices] : (user.device_id ? [user.device_id] : []);
+        const nextDevices = curDevices.filter(id => id !== targetDevId);
+        const curDetails = normalizeDeviceDetails(user.device_details, curDevices, user.device_id, Number(user.last_login_at) || Number(user.created_at) || 0);
+        const nextDetails = curDetails.filter(d => d.deviceId !== targetDevId);
+        const nextDeviceId = user.device_id === targetDevId ? (nextDevices[0] || '') : (user.device_id || '');
+        const nextLastDevice = user.last_login_device === targetDevId ? (nextDevices[0] || '') : (user.last_login_device || '');
+        await pool.query(
+          `UPDATE users SET devices = $1::jsonb, device_details = $2::jsonb, device_id = $3, last_login_device = $4 WHERE phone_no = $5`,
+          [JSON.stringify(nextDevices), JSON.stringify(nextDetails), nextDeviceId, nextLastDevice, phoneNo]
+        );
+        await pool.query(`DELETE FROM user_sessions WHERE phone_no = $1 AND device_id = $2`, [phoneNo, targetDevId]).catch(() => {});
+        return sendJson(res, 200, {
+          success: true,
+          message: `စက် (${targetDevId}) ကို ဖယ်ရှားပြီးပါပြီ`
+        });
+      }
+
       async function propagateExpiry(targetUser, nextExp) {
         if ((targetUser.role || 'ADMIN').toUpperCase() === 'ADMIN') {
           const { rows: mgrs } = await pool.query(`SELECT phone_no FROM users WHERE role = 'MANAGER' AND admin_phone = $1`, [targetUser.phone_no]);
@@ -3853,6 +3998,73 @@ const server = http.createServer(async (req, res) => {
         daysLeft: Math.max(0, daysLeft),
         status: 'on'
       });
+    }
+
+    // Admin: Remove individual device, session, or orphan device login (POST /api/admin/device/remove)
+    if (pathname === '/api/admin/device/remove' && method === 'POST') {
+      const adminAuth = await requireAdminAuth(req, res);
+      if (!adminAuth) return;
+
+      const body = await parseJsonBody(req);
+      const phoneNo = String(body.phoneNo || '').trim();
+      const deviceId = String(body.deviceId || '').trim();
+      const deleteOrphanAccount = body.deleteOrphanAccount === true;
+      if (!phoneNo) {
+        return sendJson(res, 400, { success: false, message: 'phoneNo လိုအပ်ပါသည်' });
+      }
+
+      const result = await withTransaction(async (client) => {
+        const hierarchy = await getAccountHierarchySnapshot(client);
+        const existingUser = hierarchy.userByPhone.get(phoneNo) || null;
+        const hasMainAdmin = hierarchy.validPhonesSet.has(phoneNo);
+
+        if (deleteOrphanAccount) {
+          if (hasMainAdmin) {
+            return { error: 'Main Admin နှင့် ချိတ်ဆက်ထားသော အကောင့်ကို ဤနေရာမှ ဖျက်၍မရပါ' };
+          }
+          await client.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [phoneNo]);
+          if (existingUser && String(existingUser.role || 'ADMIN').toUpperCase() !== 'ADMIN') {
+            await deleteUserCascade(client, phoneNo);
+            return { success: true, message: `Main Admin မရှိသော ${existingUser.role} (${phoneNo}) နှင့် Device များကို ဖျက်ပြီးပါပြီ` };
+          }
+          return { success: true, message: `Main Admin မရှိသော (${phoneNo}) ၏ Login Device Session များကို ဖျက်ပြီးပါပြီ` };
+        }
+
+        if (deviceId) {
+          await client.query(`DELETE FROM user_sessions WHERE phone_no = $1 AND device_id = $2`, [phoneNo, deviceId]);
+          if (existingUser) {
+            const { rows: uRows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [phoneNo]);
+            const u = uRows[0];
+            if (u) {
+              const curDevices = Array.isArray(u.devices) ? [...u.devices] : (u.device_id ? [u.device_id] : []);
+              const nextDevices = curDevices.filter(id => id !== deviceId);
+              const curDetails = normalizeDeviceDetails(u.device_details, curDevices, u.device_id, Number(u.last_login_at) || Number(u.created_at) || 0);
+              const nextDetails = curDetails.filter(d => d.deviceId !== deviceId);
+              const nextDeviceId = u.device_id === deviceId ? (nextDevices[0] || '') : (u.device_id || '');
+              const nextLastDevice = u.last_login_device === deviceId ? (nextDevices[0] || '') : (u.last_login_device || '');
+              await client.query(
+                `UPDATE users SET devices = $1::jsonb, device_details = $2::jsonb, device_id = $3, last_login_device = $4 WHERE phone_no = $5`,
+                [JSON.stringify(nextDevices), JSON.stringify(nextDetails), nextDeviceId, nextLastDevice, phoneNo]
+              );
+            }
+          }
+          return { success: true, message: `စက် (${deviceId}) ကို Device စာရင်းမှ ဖျက်ပြီးပါပြီ` };
+        }
+
+        await client.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [phoneNo]);
+        if (existingUser) {
+          await client.query(
+            `UPDATE users SET devices = '[]'::jsonb, device_details = '[]'::jsonb, device_id = '', last_login_device = '' WHERE phone_no = $1`,
+            [phoneNo]
+          );
+        }
+        return { success: true, message: `${phoneNo} ၏ စက်စာရင်းအားလုံးကို Reset လုပ်ပြီးပါပြီ` };
+      });
+
+      if (result.error) {
+        return sendJson(res, 400, { success: false, message: result.error });
+      }
+      return sendJson(res, 200, result);
     }
 
     // Admin: Update User Info (POST /api/admin/user/update)
@@ -4959,61 +5171,115 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Admin: Scan Orphaned Cloud Data whose owner account no longer exists (GET /api/admin/orphans)
+    // Admin: Scan Orphaned Cloud Data & Accounts/Devices with NO Valid Main Admin (GET /api/admin/orphans)
     if (pathname === '/api/admin/orphans' && method === 'GET') {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
+      const hierarchy = await getAccountHierarchySnapshot(pool);
+      const validPhones = hierarchy.validPhonesList;
       const tableCounts = {};
       const byPhoneMap = {};
       let totalOrphanRows = 0;
+
+      const ensureOrphanEntry = (phoneKey) => {
+        if (!byPhoneMap[phoneKey]) {
+          const u = phoneKey !== '(empty)' ? hierarchy.userByPhone.get(phoneKey) : null;
+          const uRole = u ? String(u.role || 'ADMIN').toUpperCase() : '';
+          byPhoneMap[phoneKey] = {
+            phone: phoneKey,
+            hasUserRow: Boolean(u),
+            role: uRole || 'NONE',
+            username: u ? (u.username || '') : '',
+            businessName: u ? (u.business_name || '') : '',
+            reason: u
+              ? `Main Admin မရှိသော ${uRole === 'MANAGER' ? 'Manager' : (uRole === 'CASHIER' ? 'Cashier' : uRole)} အကောင့်`
+              : (phoneKey === '(empty)' ? 'ဖုန်းနံပါတ် မပါဝင်သော Data' : 'Main Admin / Account မရှိတော့ပါ'),
+            vouchers: 0,
+            products: 0,
+            others: 0,
+            devices: 0,
+            total: 0
+          };
+        }
+        return byPhoneMap[phoneKey];
+      };
 
       for (const tableName of CLOUD_TABLES) {
         const { rows } = await pool.query(
           `SELECT COALESCE(NULLIF(TRIM(t.user_phone), ''), '(empty)') AS orphan_phone, COUNT(*)::int AS cnt
            FROM ${tableName} t
-           WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.phone_no = t.user_phone)
-              OR TRIM(COALESCE(t.user_phone, '')) = ''
-           GROUP BY 1`
+           WHERE TRIM(COALESCE(t.user_phone, '')) = ''
+              OR NOT (t.user_phone = ANY($1::text[]))
+           GROUP BY 1`,
+          [validPhones]
         );
         let tableTotal = 0;
         for (const r of rows) {
           const cnt = Number(r.cnt) || 0;
           tableTotal += cnt;
-          if (!byPhoneMap[r.orphan_phone]) {
-            byPhoneMap[r.orphan_phone] = {
-              phone: r.orphan_phone,
-              vouchers: 0,
-              products: 0,
-              others: 0,
-              total: 0
-            };
-          }
+          const entry = ensureOrphanEntry(r.orphan_phone);
           if (tableName === 'cloud_vouchers') {
-            byPhoneMap[r.orphan_phone].vouchers += cnt;
+            entry.vouchers += cnt;
           } else if (tableName === 'cloud_products') {
-            byPhoneMap[r.orphan_phone].products += cnt;
+            entry.products += cnt;
           } else {
-            byPhoneMap[r.orphan_phone].others += cnt;
+            entry.others += cnt;
           }
-          byPhoneMap[r.orphan_phone].total += cnt;
+          entry.total += cnt;
         }
         tableCounts[tableName] = tableTotal;
         totalOrphanRows += tableTotal;
       }
 
+      // Also scan orphan sub-accounts (MANAGER/CASHIER with no valid Main Admin) and orphan user_sessions
+      const orphanSubAccounts = [];
+      for (const u of hierarchy.allUsers) {
+        if (!hierarchy.validPhonesSet.has(u.phone_no)) {
+          const entry = ensureOrphanEntry(u.phone_no);
+          const { rows: uFull } = await pool.query(`SELECT devices, device_id FROM users WHERE phone_no = $1 LIMIT 1`, [u.phone_no]);
+          const devArr = Array.isArray(uFull[0]?.devices) ? uFull[0].devices : (uFull[0]?.device_id ? [uFull[0].device_id] : []);
+          entry.devices = Math.max(entry.devices, devArr.length);
+          orphanSubAccounts.push({
+            phone_no: u.phone_no,
+            username: u.username || '',
+            business_name: u.business_name || '',
+            role: String(u.role || '').toUpperCase(),
+            admin_phone: u.admin_phone || '',
+            deviceCount: devArr.length
+          });
+        }
+      }
+
+      const { rows: orphanSessionRows } = await pool.query(
+        `SELECT phone_no, COUNT(DISTINCT COALESCE(NULLIF(device_id, ''), token_hash))::int AS dev_cnt
+         FROM user_sessions
+         WHERE TRIM(COALESCE(phone_no, '')) = ''
+            OR NOT (phone_no = ANY($1::text[]))
+         GROUP BY 1`,
+        [validPhones]
+      );
+      let orphanSessionsTotal = 0;
+      for (const sr of orphanSessionRows) {
+        const key = String(sr.phone_no || '').trim() || '(empty)';
+        const cnt = Number(sr.dev_cnt) || 0;
+        orphanSessionsTotal += cnt;
+        const entry = ensureOrphanEntry(key);
+        entry.devices = Math.max(entry.devices, cnt);
+      }
+
       const [validVouchersRes, validProductsRes] = await Promise.all([
         pool.query(
-          `SELECT COUNT(*)::int AS cnt FROM cloud_vouchers t
-           WHERE EXISTS (SELECT 1 FROM users u WHERE u.phone_no = t.user_phone)`
+          `SELECT COUNT(*)::int AS cnt FROM cloud_vouchers t WHERE t.user_phone = ANY($1::text[])`,
+          [validPhones]
         ),
         pool.query(
-          `SELECT COUNT(*)::int AS cnt FROM cloud_products t
-           WHERE EXISTS (SELECT 1 FROM users u WHERE u.phone_no = t.user_phone)`
+          `SELECT COUNT(*)::int AS cnt FROM cloud_products t WHERE t.user_phone = ANY($1::text[])`,
+          [validPhones]
         )
       ]);
 
-      const orphanPhones = Object.values(byPhoneMap).sort((a, b) => b.total - a.total);
+      const orphanPhones = Object.values(byPhoneMap).sort((a, b) => (b.total + b.devices) - (a.total + a.devices));
       const otherTablesTotal = totalOrphanRows - (tableCounts.cloud_vouchers || 0) - (tableCounts.cloud_products || 0);
 
       return sendJson(res, 200, {
@@ -5021,6 +5287,9 @@ const server = http.createServer(async (req, res) => {
         totalOrphanRows,
         orphanPhonesCount: orphanPhones.length,
         orphanPhones,
+        orphanSubAccountsCount: orphanSubAccounts.length,
+        orphanSubAccounts,
+        orphanSessionsCount: orphanSessionsTotal,
         summary: {
           vouchers: tableCounts.cloud_vouchers || 0,
           voucherItems: tableCounts.cloud_voucher_items || 0,
@@ -5030,7 +5299,9 @@ const server = http.createServer(async (req, res) => {
           expenses: tableCounts.cloud_expenses || 0,
           payments: tableCounts.cloud_payments || 0,
           stockAdjustments: tableCounts.cloud_stock_adjustments || 0,
-          others: otherTablesTotal
+          others: otherTablesTotal,
+          orphanAccounts: orphanSubAccounts.length,
+          orphanDevices: orphanPhones.reduce((s, p) => s + (Number(p.devices) || 0), 0)
         },
         tableCounts,
         protectedValid: {
@@ -5040,38 +5311,158 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Admin: Cleanup ONLY Orphaned Cloud Data (POST /api/admin/orphans/cleanup)
-    // Strictly preserves all data belonging to any existing user in `users`
+    // Admin: Cleanup ONLY Orphaned / No-Main-Admin Cloud Data (POST /api/admin/orphans/cleanup)
+    // Strictly preserves all data belonging to valid Main Admin accounts and their linked branches
     if (pathname === '/api/admin/orphans/cleanup' && method === 'POST') {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
+      const body = await parseJsonBody(req).catch(() => ({}));
+      const requestedPhones = Array.isArray(body?.phones)
+        ? body.phones.map(p => String(p || '').trim()).filter(Boolean)
+        : null;
+      const includeOrphanAccounts = body?.includeOrphanAccounts !== false;
+
       const deletedCounts = {};
       let totalDeleted = 0;
+      let deletedAccounts = 0;
+      let deletedSessions = 0;
 
       await withTransaction(async (client) => {
+        const hierarchy = await getAccountHierarchySnapshot(client);
+        const validPhones = hierarchy.validPhonesList;
+        const validSet = hierarchy.validPhonesSet;
+
+        // If specific phones were requested, strictly exclude any valid Main-Admin-backed phone
+        const targetSpecificPhones = requestedPhones
+          ? requestedPhones.filter(p => !validSet.has(p))
+          : null;
+        const includeEmpty = !targetSpecificPhones || targetSpecificPhones.includes('(empty)');
+        const explicitNonEmpty = targetSpecificPhones
+          ? targetSpecificPhones.filter(p => p !== '(empty)')
+          : null;
+
+        if (targetSpecificPhones && targetSpecificPhones.length === 0) {
+          return;
+        }
+
+        const buildWhereClause = (col = 't.user_phone') => {
+          if (explicitNonEmpty !== null) {
+            if (includeEmpty && explicitNonEmpty.length > 0) {
+              return {
+                sql: `(TRIM(COALESCE(${col}, '')) = '' OR (${col} = ANY($1::text[]) AND NOT (${col} = ANY($2::text[]))))`,
+                params: [explicitNonEmpty, validPhones]
+              };
+            } else if (includeEmpty) {
+              return { sql: `TRIM(COALESCE(${col}, '')) = ''`, params: [] };
+            } else {
+              return {
+                sql: `(${col} = ANY($1::text[]) AND NOT (${col} = ANY($2::text[])))`,
+                params: [explicitNonEmpty, validPhones]
+              };
+            }
+          }
+          return {
+            sql: `(TRIM(COALESCE(${col}, '')) = '' OR NOT (${col} = ANY($1::text[])))`,
+            params: [validPhones]
+          };
+        };
+
+        const imgWhere = buildWhereClause('t.user_phone');
+        const { rows: imgRowsToClean } = await client.query(
+          `SELECT image_id, user_phone FROM cloud_product_images t WHERE ${imgWhere.sql}`,
+          imgWhere.params
+        );
+
         for (const tableName of CLOUD_TABLES) {
+          const w = buildWhereClause('t.user_phone');
           const result = await client.query(
-            `DELETE FROM ${tableName} t
-             WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.phone_no = t.user_phone)
-                OR TRIM(COALESCE(t.user_phone, '')) = ''`
+            `DELETE FROM ${tableName} t WHERE ${w.sql}`,
+            w.params
           );
           const count = Number(result.rowCount) || 0;
           deletedCounts[tableName] = count;
           totalDeleted += count;
         }
+
+        for (const ir of imgRowsToClean) {
+          await deleteUnusedProductImageFile(client, ir.image_id, ir.user_phone);
+        }
+        const cleanedFolders = new Set(imgRowsToClean.map(ir => ir.user_phone).filter(p => p && !validSet.has(p)));
+        for (const pClean of cleanedFolders) {
+          const accountDir = path.join(PRODUCT_IMAGE_DIR, sanitizeAccountFolder(pClean));
+          if (fs.existsSync(accountDir)) {
+            try { fs.rmSync(accountDir, { recursive: true, force: true }); } catch (_) {}
+          }
+        }
+
+        const sessWhere = buildWhereClause('t.phone_no');
+        const sessRes = await client.query(`DELETE FROM user_sessions t WHERE ${sessWhere.sql}`, sessWhere.params);
+        deletedSessions = Number(sessRes.rowCount) || 0;
+
+        if (includeOrphanAccounts) {
+          const accWhere = buildWhereClause('t.phone_no');
+          const accRes = await client.query(
+            `DELETE FROM users t WHERE UPPER(COALESCE(t.role, 'ADMIN')) <> 'ADMIN' AND (${accWhere.sql})`,
+            accWhere.params
+          );
+          deletedAccounts = Number(accRes.rowCount) || 0;
+        }
       });
 
-      console.log(`[ORPHAN CLEANUP] Deleted ${totalDeleted} orphaned cloud rows across ${CLOUD_TABLES.length} tables.`);
+      console.log(`[ORPHAN CLEANUP] Deleted ${totalDeleted} cloud rows, ${deletedAccounts} orphan sub-accounts, ${deletedSessions} orphan sessions.`);
 
+      const grandTotal = totalDeleted + deletedAccounts + deletedSessions;
       return sendJson(res, 200, {
         success: true,
         totalDeleted,
         deletedCounts,
-        message: totalDeleted > 0
-          ? `အကောင့်မရှိတော့သော Cloud Data စုစုပေါင်း (${totalDeleted}) ခုကို ဖျက်သိမ်းရှင်းလင်းပြီးပါပြီ (Account ရှိသော Data များကို မဖျက်ဘဲ ထိန်းသိမ်းထားပါသည်)`
-          : 'အကောင့်မရှိဘဲ ကျန်နေသော Cloud Data မရှိပါ'
+        deletedAccounts,
+        deletedSessions,
+        message: grandTotal > 0
+          ? `Main Admin မရှိသော Cloud Data (${totalDeleted}) ခု${deletedAccounts > 0 ? `၊ ချိတ်ဆက်မှုမရှိသော Account (${deletedAccounts}) ခု` : ''}${deletedSessions > 0 ? ` နှင့် Login Device (${deletedSessions}) ခု` : ''} ကို ဖျက်သိမ်းရှင်းလင်းပြီးပါပြီ`
+          : 'Main Admin မရှိဘဲ ကျန်နေသော Data မရှိပါ'
       });
+    }
+
+    // Admin: Delete a single orphaned product that has NO Main Admin account (POST /api/admin/product/delete-orphan)
+    if (pathname === '/api/admin/product/delete-orphan' && method === 'POST') {
+      const adminAuth = await requireAdminAuth(req, res);
+      if (!adminAuth) return;
+
+      const body = await parseJsonBody(req).catch(() => ({}));
+      const userPhone = String(body?.userPhone ?? '');
+      const productKey = String(body?.productKey || '');
+      if (!productKey) {
+        return sendJson(res, 400, { success: false, message: 'productKey လိုအပ်ပါသည်' });
+      }
+
+      const result = await withTransaction(async (client) => {
+        const hierarchy = await getAccountHierarchySnapshot(client);
+        if (userPhone && hierarchy.validPhonesSet.has(userPhone)) {
+          return { error: 'Main Admin အကောင့်ရှိသော ဆိုင်၏ ကုန်ပစ္စည်းကို ဤနေရာမှ ဖျက်ခွင့်မရှိပါ' };
+        }
+        const { rows: targetRows } = await client.query(
+          `SELECT image_uri FROM cloud_products WHERE user_phone = $1 AND product_key = $2 LIMIT 1`,
+          [userPhone, productKey]
+        );
+        if (targetRows.length === 0) {
+          return { error: 'ကုန်ပစ္စည်း ရှာမတွေ့ပါ' };
+        }
+        await client.query(
+          `DELETE FROM cloud_products WHERE user_phone = $1 AND product_key = $2`,
+          [userPhone, productKey]
+        );
+        if (targetRows[0].image_uri) {
+          await deleteUnusedProductImageFile(client, targetRows[0].image_uri, userPhone);
+        }
+        return { success: true };
+      });
+
+      if (result.error) {
+        return sendJson(res, 400, { success: false, message: result.error });
+      }
+      return sendJson(res, 200, { success: true, message: 'Main Admin မရှိသော ကုန်ပစ္စည်းကို ဖျက်ပြီးပါပြီ' });
     }
 
     // Admin: Get recent vouchers across users or for specific user (GET /api/admin/vouchers)
@@ -5081,10 +5472,11 @@ const server = http.createServer(async (req, res) => {
 
       const rawPhone = parsedUrl.query.phoneNo;
       const userPhone = rawPhone ? await resolveTenantPhone(pool, rawPhone) : null;
+      const hierarchy = await getAccountHierarchySnapshot(pool);
 
       const { rows } = userPhone
         ? await pool.query(
-            `SELECT v.*, COALESCE(u.business_name, '') AS owner_shop, (u.phone_no IS NOT NULL) AS owner_exists
+            `SELECT v.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_vouchers v
              LEFT JOIN users u ON u.phone_no = v.user_phone
              WHERE v.user_phone = $1
@@ -5093,19 +5485,26 @@ const server = http.createServer(async (req, res) => {
             [userPhone]
           )
         : await pool.query(
-            `SELECT v.*, COALESCE(u.business_name, '') AS owner_shop, (u.phone_no IS NOT NULL) AS owner_exists
+            `SELECT v.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_vouchers v
              LEFT JOIN users u ON u.phone_no = v.user_phone
              ORDER BY v.timestamp DESC
              LIMIT 200`
           );
 
-      const list = rows.map(r => ({
-        ...mapVoucherRow(r),
-        ownerPhone: r.user_phone,
-        ownerShop: r.owner_shop || '',
-        hasAccount: Boolean(r.owner_exists)
-      }));
+      const list = rows.map(r => {
+        const rootAdmin = hierarchy.rootAdminByPhone.get(r.user_phone) || null;
+        return {
+          ...mapVoucherRow(r),
+          ownerPhone: r.user_phone,
+          ownerShop: r.owner_shop || '',
+          ownerRole: r.owner_role || '',
+          hasAccount: Boolean(r.owner_exists),
+          hasMainAdmin: Boolean(rootAdmin),
+          mainAdminPhone: rootAdmin ? rootAdmin.phone_no : '',
+          mainAdminName: rootAdmin ? (rootAdmin.business_name || rootAdmin.username || rootAdmin.phone_no) : ''
+        };
+      });
 
       return sendJson(res, 200, {
         success: true,
@@ -5121,10 +5520,11 @@ const server = http.createServer(async (req, res) => {
 
       const rawPhone = parsedUrl.query.phoneNo;
       const userPhone = rawPhone ? await resolveTenantPhone(pool, rawPhone) : null;
+      const hierarchy = await getAccountHierarchySnapshot(pool);
 
       const { rows } = userPhone
         ? await pool.query(
-            `SELECT p.*, COALESCE(u.business_name, '') AS owner_shop, (u.phone_no IS NOT NULL) AS owner_exists
+            `SELECT p.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_products p
              LEFT JOIN users u ON u.phone_no = p.user_phone
              WHERE p.user_phone = $1
@@ -5132,18 +5532,26 @@ const server = http.createServer(async (req, res) => {
             [userPhone]
           )
         : await pool.query(
-            `SELECT p.*, COALESCE(u.business_name, '') AS owner_shop, (u.phone_no IS NOT NULL) AS owner_exists
+            `SELECT p.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_products p
              LEFT JOIN users u ON u.phone_no = p.user_phone
              ORDER BY p.name ASC`
           );
 
-      const list = rows.map(r => ({
-        ...mapProductRow(r),
-        ownerPhone: r.user_phone,
-        ownerShop: r.owner_shop || '',
-        hasAccount: Boolean(r.owner_exists)
-      }));
+      const list = rows.map(r => {
+        const rootAdmin = hierarchy.rootAdminByPhone.get(r.user_phone) || null;
+        return {
+          ...mapProductRow(r),
+          productKey: r.product_key || '',
+          ownerPhone: r.user_phone,
+          ownerShop: r.owner_shop || '',
+          ownerRole: r.owner_role || '',
+          hasAccount: Boolean(r.owner_exists),
+          hasMainAdmin: Boolean(rootAdmin),
+          mainAdminPhone: rootAdmin ? rootAdmin.phone_no : '',
+          mainAdminName: rootAdmin ? (rootAdmin.business_name || rootAdmin.username || rootAdmin.phone_no) : ''
+        };
+      });
 
       return sendJson(res, 200, {
         success: true,
