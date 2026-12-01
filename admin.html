@@ -27,23 +27,110 @@
 </head>
 <body class="bg-slate-50 text-slate-800 min-h-screen overflow-x-hidden">
 
-  <!-- Top Navbar (Light SaaS Control Plane) -->
-  <header class="bg-white/95 backdrop-blur-md border-b border-slate-200/80 text-slate-800 sticky top-0 z-40">
-    <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2">
+  <!-- Drawer Overlay (Mobile & Tablet only) -->
+  <div id="drawerOverlay" onclick="toggleDrawer()" class="hidden lg:hidden fixed inset-0 bg-slate-900/40 backdrop-blur-[2px] z-40 transition-opacity opacity-0 duration-300"></div>
+
+  <!-- Responsive Navigation Sidebar (Docked on Desktop >= lg, Slide-out Drawer on Tablet & Mobile < lg) -->
+  <aside id="menuDrawer" class="fixed top-0 left-0 bottom-0 w-72 lg:w-64 xl:w-72 bg-white text-slate-800 z-50 lg:z-30 transform -translate-x-full invisible pointer-events-none lg:translate-x-0 lg:visible lg:pointer-events-auto transition-all duration-300 ease-in-out flex flex-col shadow-2xl lg:shadow-sm border-r border-slate-200/80">
+    <!-- Sidebar / Drawer Header -->
+    <div class="px-5 h-16 border-b border-slate-100 flex items-center justify-between shrink-0">
+      <div onclick="switchView('overview'); if (window.innerWidth < 1024) toggleDrawer();" class="cursor-pointer flex items-center space-x-3">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center font-black text-base text-white shadow-md shadow-indigo-500/25">
+          UN
+        </div>
+        <div>
+          <h2 class="text-base font-extrabold text-slate-900 tracking-tight leading-tight">UN POS Cloud</h2>
+          <p class="text-[11px] text-slate-400 font-medium">SaaS Control Plane</p>
+        </div>
+      </div>
+      <button onclick="toggleDrawer()" class="lg:hidden p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition" aria-label="Close Menu">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
+    </div>
+
+    <!-- Sidebar Navigation Links -->
+    <nav class="flex-1 px-3.5 py-5 space-y-1.5 overflow-y-auto custom-scrollbar">
+      <p class="px-3 pb-2 text-[11px] font-bold text-slate-400 uppercase tracking-wider">WORKSPACE MODULES</p>
+
+      <button onclick="switchView('overview'); if (window.innerWidth < 1024) toggleDrawer();" class="drawer-link active w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition bg-indigo-600 text-white shadow-md shadow-indigo-500/25" data-view="overview">
+        <svg class="w-5 h-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"></path>
+        </svg>
+        <span class="truncate">Overview (ပင်မစာမျက်နှာ)</span>
+      </button>
+
+      <button onclick="switchView('accounts'); if (window.innerWidth < 1024) toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="accounts">
+        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"></path>
+        </svg>
+        <span class="truncate">Accounts &amp; Subscriptions</span>
+      </button>
+
+      <button onclick="switchView('products'); if (window.innerWidth < 1024) toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="products">
+        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"></path>
+        </svg>
+        <span class="truncate">Products &amp; Inventory</span>
+      </button>
+
+      <button onclick="switchView('sales'); if (window.innerWidth < 1024) toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="sales">
+        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
+        </svg>
+        <span class="truncate">Sales, Vouchers &amp; CRM</span>
+      </button>
+
+      <button onclick="switchView('database'); if (window.innerWidth < 1024) toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="database">
+        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"></path>
+        </svg>
+        <span class="truncate">Database &amp; Backups</span>
+      </button>
+
+      <button onclick="switchView('settings'); if (window.innerWidth < 1024) toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="settings">
+        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
+        </svg>
+        <span class="truncate">System Settings</span>
+      </button>
+    </nav>
+
+    <!-- Drawer Footer -->
+    <div class="p-4 border-t border-slate-100 bg-white space-y-3 shrink-0">
+      <div class="flex items-center space-x-2 px-1">
+        <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0"></span>
+        <span id="drawerServerHost" class="text-xs text-slate-500 font-mono truncate">api.unmobileposmm.top</span>
+      </div>
+      <button onclick="handleAdminLogout()" class="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-rose-50 hover:text-rose-600 text-slate-700 text-sm font-semibold border border-slate-200 transition flex items-center justify-center space-x-2">
+        <svg class="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path>
+        </svg>
+        <span>Sign Out</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Full-Width App Shell Wrapper -->
+  <div class="min-h-screen flex flex-col w-full lg:pl-64 xl:pl-72 transition-all duration-300">
+
+  <!-- Top Navbar (Full-Width Desktop, Tablet & Mobile) -->
+  <header class="bg-white/95 backdrop-blur-md border-b border-slate-200/80 text-slate-800 sticky top-0 z-30 w-full">
+    <div class="w-full px-3 sm:px-5 lg:px-8 h-16 flex items-center justify-between gap-2">
       <div class="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-        <!-- Drawer Hamburger Button -->
-        <button onclick="toggleDrawer()" class="p-2 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200/80 focus:outline-none transition shrink-0" title="Workspace Menu">
+        <!-- Mobile & Tablet Drawer Hamburger Button -->
+        <button onclick="toggleDrawer()" class="lg:hidden p-2 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200/80 focus:outline-none transition shrink-0" title="Workspace Menu">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
           </svg>
         </button>
 
-        <div onclick="switchView('overview')" class="cursor-pointer w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center shadow-md shadow-indigo-500/20 font-black text-base sm:text-lg text-white shrink-0">
+        <div onclick="switchView('overview')" class="lg:hidden cursor-pointer w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center shadow-md shadow-indigo-500/20 font-black text-base text-white shrink-0">
           UN
         </div>
         <div class="min-w-0">
           <div class="flex items-center space-x-2">
-            <h1 id="headerViewTitle" class="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap truncate">Overview (ပင်မစာမျက်နှာ)</h1>
+            <h1 id="headerViewTitle" class="text-sm sm:text-base lg:text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap truncate">Overview (ပင်မစာမျက်နှာ)</h1>
             <span class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap shrink-0">
               <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse mr-1.5"></span> Online
             </span>
@@ -52,15 +139,15 @@
         </div>
       </div>
 
-      <div class="flex items-center space-x-2 shrink-0">
-        <button onclick="refreshActiveWorkspace()" class="inline-flex items-center space-x-1.5 px-3 py-1.5 sm:py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold border border-slate-200 shadow-sm transition whitespace-nowrap">
-          <svg class="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <div class="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
+        <button onclick="refreshActiveWorkspace()" class="inline-flex items-center space-x-1.5 px-2.5 sm:px-3 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold border border-slate-200 shadow-sm transition whitespace-nowrap" title="Refresh">
+          <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path>
           </svg>
-          <span>Refresh</span>
+          <span class="hidden sm:inline">Refresh</span>
         </button>
 
-        <button onclick="openCreateUserModal()" class="inline-flex items-center space-x-1 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-sm shadow-indigo-600/20 transition whitespace-nowrap">
+        <button onclick="openCreateUserModal()" class="inline-flex items-center space-x-1 px-2.5 sm:px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-sm shadow-indigo-600/20 transition whitespace-nowrap">
           <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path>
           </svg>
@@ -75,90 +162,35 @@
         </button>
       </div>
     </div>
-  </header>
 
-  <!-- Slide-out Menu Drawer (Light SaaS Control Plane) -->
-  <div id="drawerOverlay" onclick="toggleDrawer()" class="hidden fixed inset-0 bg-slate-900/40 backdrop-blur-[2px] z-40 transition-opacity opacity-0 duration-300"></div>
-
-  <aside id="menuDrawer" class="fixed top-0 left-0 bottom-0 w-72 sm:w-80 bg-white text-slate-800 z-50 transform -translate-x-full invisible pointer-events-none transition-all duration-300 ease-in-out flex flex-col shadow-2xl border-r border-slate-200/80">
-    <!-- Drawer Header -->
-    <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-      <div class="flex items-center space-x-3">
-        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center font-black text-base text-white shadow-md shadow-indigo-500/25">
-          UN
-        </div>
-        <div>
-          <h2 class="text-base font-extrabold text-slate-900 tracking-tight leading-tight">UN POS Cloud</h2>
-          <p class="text-xs text-slate-400 font-medium">SaaS Control Plane</p>
-        </div>
-      </div>
-      <button onclick="toggleDrawer()" class="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition">
-        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+    <!-- Mobile & Tablet Full-Width Quick Module Bar (< lg) -->
+    <nav aria-label="Quick Module Navigation" class="lg:hidden border-t border-slate-100 bg-slate-50/90 px-2 sm:px-5 py-2 flex md:grid md:grid-cols-6 items-center gap-1.5 overflow-x-auto custom-scrollbar">
+      <button type="button" onclick="switchView('overview')" class="quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-indigo-600 text-white shadow-sm" data-view="overview">
+        <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"></path></svg>
+        <span class="whitespace-nowrap">Overview</span>
       </button>
-    </div>
-
-    <!-- Drawer Navigation Links -->
-    <nav class="flex-1 px-4 py-5 space-y-1.5 overflow-y-auto custom-scrollbar">
-      <p class="px-3 pb-2 text-[11px] font-bold text-slate-400 uppercase tracking-wider">WORKSPACE MODULES</p>
-
-      <button onclick="switchView('overview'); toggleDrawer();" class="drawer-link active w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition bg-indigo-600 text-white shadow-md shadow-indigo-500/25" data-view="overview">
-        <svg class="w-5 h-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"></path>
-        </svg>
-        <span>Overview (ပင်မစာမျက်နှာ)</span>
+      <button type="button" onclick="switchView('accounts')" class="quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-white text-slate-600 border border-slate-200 hover:bg-slate-100" data-view="accounts">
+        <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+        <span class="whitespace-nowrap">Accounts</span>
       </button>
-
-      <button onclick="switchView('accounts'); toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="accounts">
-        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"></path>
-        </svg>
-        <span>Accounts &amp; Subscriptions</span>
+      <button type="button" onclick="switchView('products')" class="quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-white text-slate-600 border border-slate-200 hover:bg-slate-100" data-view="products">
+        <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"></path></svg>
+        <span class="whitespace-nowrap">Products</span>
       </button>
-
-      <button onclick="switchView('products'); toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="products">
-        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"></path>
-        </svg>
-        <span>Products &amp; Inventory</span>
+      <button type="button" onclick="switchView('sales')" class="quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-white text-slate-600 border border-slate-200 hover:bg-slate-100" data-view="sales">
+        <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
+        <span class="whitespace-nowrap">Sales/CRM</span>
       </button>
-
-      <button onclick="switchView('sales'); toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="sales">
-        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
-        </svg>
-        <span>Sales, Vouchers &amp; CRM</span>
+      <button type="button" onclick="switchView('database')" class="quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-white text-slate-600 border border-slate-200 hover:bg-slate-100" data-view="database">
+        <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"></path></svg>
+        <span class="whitespace-nowrap">Database</span>
       </button>
-
-      <button onclick="switchView('database'); toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="database">
-        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"></path>
-        </svg>
-        <span>Database &amp; Backups</span>
-      </button>
-
-      <button onclick="switchView('settings'); toggleDrawer();" class="drawer-link w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900" data-view="settings">
-        <svg class="w-5 h-5 shrink-0 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
-        </svg>
-        <span>System Settings</span>
+      <button type="button" onclick="switchView('settings')" class="quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-white text-slate-600 border border-slate-200 hover:bg-slate-100" data-view="settings">
+        <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+        <span class="whitespace-nowrap">Settings</span>
       </button>
     </nav>
-
-    <!-- Drawer Footer -->
-    <div class="p-4 border-t border-slate-100 bg-white space-y-3">
-      <div class="flex items-center space-x-2 px-1">
-        <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0"></span>
-        <span id="drawerServerHost" class="text-xs text-slate-500 font-mono truncate">api.unmobileposmm.top</span>
-      </div>
-      <button onclick="handleAdminLogout()" class="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold border border-slate-200 transition flex items-center justify-center space-x-2">
-        <svg class="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path>
-        </svg>
-        <span>Sign Out</span>
-      </button>
-    </div>
-  </aside>
+  </header>
 
   <!-- Login Modal / Glassmorphism Overlay (when unauthenticated) -->
   <div id="loginOverlay" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
@@ -205,8 +237,8 @@
     </div>
   </div>
 
-  <!-- Main Content -->
-  <main class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-6 w-full space-y-6">
+  <!-- Main Content (Full-Width Responsive Workspace) -->
+  <main class="w-full px-3 sm:px-5 lg:px-8 py-5 sm:py-6 flex-1 space-y-6">
 
     <!-- MODULE 0: OVERVIEW (ပင်မစာမျက်နှာ) -->
     <div id="viewOverview" class="space-y-6">
@@ -503,13 +535,12 @@
               <th class="py-3.5 px-4 whitespace-nowrap">ချိတ်ဆက်စက် (Devices)</th>
               <th class="py-3.5 px-4 whitespace-nowrap">အခြေအနေ (Status)</th>
               <th class="py-3.5 px-4 whitespace-nowrap">သက်တမ်းကုန်ဆုံးချိန် (Expiry)</th>
-              <th class="py-3.5 px-4 whitespace-nowrap">အမြန်သက်တမ်းတိုး (Quick Renew)</th>
               <th class="py-3.5 px-4 pr-6 text-right whitespace-nowrap">လုပ်ဆောင်ချက် (Actions)</th>
             </tr>
           </thead>
           <tbody id="usersTableBody" class="divide-y divide-slate-100">
             <tr>
-              <td colspan="7" class="py-12 text-center text-slate-400">
+              <td colspan="6" class="py-12 text-center text-slate-400">
                 <svg class="w-8 h-8 mx-auto mb-2 animate-spin text-indigo-500" fill="none" viewBox="0 0 24 24">
                   <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                   <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
@@ -525,18 +556,23 @@
 
       <!-- Accounts Sub-Panel 2: Device Limit Monitor -->
       <div id="accountsDevicesPanel" class="space-y-5 hidden">
-        <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
-            <h2 class="text-base font-bold text-slate-900 flex items-center space-x-2">
-              <span>Device Limit Monitor (၅ လုံးတွဲ စက်ချိတ်ဆက်မှု စစ်ဆေးခြင်း)</span>
+            <h2 class="text-base font-bold text-slate-900 flex flex-wrap items-center gap-2">
+              <span>Device Limit Monitor (Main Admin အလိုက် စက်ချိတ်ဆက်မှု စစ်ဆေးခြင်း)</span>
               <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                Auto Sync Active
+                Admin · Manager · Cashier
               </span>
             </h2>
-            <p class="text-xs text-slate-500 mt-1">အကောင့်တစ်ခုစီတွင် သတ်မှတ်ထားသော Device Limit အတိုင်း ချိတ်ဆက်ထားသည့် စက်စာရင်းနှင့် နောက်ဆုံး Login အချိန်များ</p>
+            <p class="text-xs text-slate-500 mt-1">Main Admin နာမည်နှင့် ဖုန်းနံပါတ်အောက်တွင် Admin, Manager, Cashier Tag ခွဲ၍ Login ဝင်ထားသော Device များကို ပြသထားပါသည်။ Main Admin မရှိဘဲ ဝင်ထားသော ဖုန်းများကိုလည်း ဖျက်သိမ်းနိုင်ပါသည်။</p>
           </div>
-          <div class="flex items-center space-x-2">
-            <input type="text" id="deviceSearchInput" oninput="renderDevicesView()" placeholder="ဆိုင် / ဖုန်း / Model ရှာရန်..." class="w-48 sm:w-60 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="inline-flex items-center space-x-1 bg-slate-100 p-1 rounded-xl">
+              <button type="button" id="devFilterAllBtn" onclick="setDeviceMonitorFilter('all')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white text-slate-900 shadow-sm">အားလုံး</button>
+              <button type="button" id="devFilterLoggedInBtn" onclick="setDeviceMonitorFilter('logged_in')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-indigo-700">Device ဝင်ထား</button>
+              <button type="button" id="devFilterOrphanBtn" onclick="setDeviceMonitorFilter('orphan')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-rose-700">Main Admin မရှိ (<span id="devOrphanCountBadge">0</span>)</button>
+            </div>
+            <input type="text" id="deviceSearchInput" oninput="renderDevicesView()" placeholder="Main Admin / ဖုန်း / Model ရှာရန်..." class="w-48 sm:w-56 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500">
             <button onclick="fetchUsersAndStats()" class="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-700 text-xs font-bold border border-indigo-200 hover:bg-indigo-100 transition shrink-0">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
               <span>Refresh</span>
@@ -544,7 +580,9 @@
           </div>
         </div>
 
-        <div id="devicesContainer" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div id="orphanDevicesSection" class="hidden space-y-3"></div>
+
+        <div id="devicesContainer" class="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3 gap-5">
           <!-- Rendered dynamically by renderDevicesView() -->
         </div>
       </div>
@@ -672,12 +710,25 @@
           <div class="inline-flex items-center space-x-1 bg-slate-100 p-1 rounded-xl">
             <button type="button" id="prodFilterAllBtn" onclick="setProductStockFilter('all')" class="px-3 py-1 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-sm">အားလုံး</button>
             <button type="button" id="prodFilterLowBtn" onclick="setProductStockFilter('low')" class="px-3 py-1 rounded-lg text-xs font-bold text-slate-600 hover:text-rose-600">Low Stock</button>
+            <button type="button" id="prodFilterOrphanBtn" onclick="setProductStockFilter('orphan')" class="px-3 py-1 rounded-lg text-xs font-bold text-slate-600 hover:text-rose-700">Main Admin မရှိ (<span id="prodOrphanBadgeCount">0</span>)</button>
           </div>
         </div>
         <button onclick="fetchCloudProducts()" class="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-sm transition shrink-0">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
           <span>Stock စာရင်း ပြန်ခေါ်မည်</span>
         </button>
+      </div>
+
+      <!-- Orphan / No-Main-Admin Products Warning Banner -->
+      <div id="productsOrphanBanner" class="hidden rounded-2xl border border-rose-200 bg-rose-50/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-rose-900">
+        <div class="flex items-start space-x-2.5">
+          <svg class="w-5 h-5 text-rose-600 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>
+          <div id="productsOrphanBannerText" class="leading-relaxed"></div>
+        </div>
+        <div class="flex items-center space-x-2 shrink-0">
+          <button type="button" onclick="setProductStockFilter('orphan')" class="px-3 py-1.5 rounded-xl bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold transition">စစ်ကြည့်မည်</button>
+          <button type="button" onclick="cleanupOrphanProductsDirect()" class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold shadow-sm transition">Main Admin မရှိသော ပစ္စည်းများ ဖျက်မည်</button>
+        </div>
       </div>
 
       <!-- Stock Reconciliation Info Card -->
@@ -876,13 +927,13 @@
           </div>
         </div>
 
-        <!-- Card 3: Cleanup Orphaned Cloud Data -->
+        <!-- Card 3: Cleanup Orphaned / No-Main-Admin Cloud Data & Accounts -->
         <div class="bg-white rounded-2xl p-6 border border-slate-200/80 shadow-sm space-y-5">
           <div class="flex items-start justify-between gap-3">
             <div>
-              <h2 class="text-base font-bold text-slate-900">အကောင့်မရှိတော့သော Cloud Data များ ရှင်းလင်းခြင်း</h2>
+              <h2 class="text-base font-bold text-slate-900">Main Admin မရှိသော / ချိတ်ဆက်မှုမရှိသော Data များ ရှင်းလင်းခြင်း</h2>
               <p class="text-xs text-slate-500 mt-1 leading-relaxed">
-                Owner Account မရှိတော့သည့် Orphan Cloud Data များကိုသာ ရှာဖွေ Remove လုပ်ပေးပါသည်။ <span class="font-semibold text-emerald-700">လက်ရှိ Account Data များကို လုံးဝ မဖျက်ပါ။</span>
+                Main Admin Account မရှိတော့သည့် (သို့မဟုတ်) Main Admin နှင့် ချိတ်ဆက်ထားခြင်းမရှိသော ကုန်ပစ္စည်း၊ Voucher၊ Manager/Cashier နှင့် Device Session များကို ရှာဖွေ ဖျက်သိမ်းပေးပါသည်။ <span class="font-semibold text-emerald-700">လက်ရှိ Main Admin နှင့် ချိတ်ဆက်ထားသော Data များကို လုံးဝ မဖျက်ပါ။</span>
               </p>
             </div>
             <button type="button" onclick="loadOrphanSummary()" id="scanOrphansBtn" class="shrink-0 inline-flex items-center space-x-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition">
@@ -895,7 +946,7 @@
             Database ကို စစ်ဆေးနေပါသည်...
           </div>
 
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
             <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
               <p class="text-[11px] font-semibold text-slate-500">Vouchers</p>
               <p id="orphanVouchersCount" class="text-lg font-bold text-slate-900 mt-0.5">-</p>
@@ -908,7 +959,11 @@
               <p class="text-[11px] font-semibold text-slate-500">အခြား Data</p>
               <p id="orphanOthersCount" class="text-lg font-bold text-slate-900 mt-0.5">-</p>
             </div>
-            <div class="rounded-xl border border-rose-200 bg-rose-50/70 p-3">
+            <div class="rounded-xl border border-amber-200 bg-amber-50/70 p-3">
+              <p class="text-[11px] font-semibold text-amber-700">Account / Devices</p>
+              <p id="orphanAccountsDevicesCount" class="text-lg font-bold text-amber-800 mt-0.5">-</p>
+            </div>
+            <div class="rounded-xl border border-rose-200 bg-rose-50/70 p-3 col-span-2 sm:col-span-1">
               <p class="text-[11px] font-semibold text-rose-600">စုစုပေါင်း ကျန်</p>
               <p id="orphanTotalCount" class="text-lg font-bold text-rose-700 mt-0.5">-</p>
             </div>
@@ -916,17 +971,17 @@
 
           <div id="protectedValidSummary" class="flex items-center space-x-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-800">
             <svg class="w-4 h-4 shrink-0 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
-            <span>Account ရှိသော Data များကို စစ်ဆေးနေပါသည်...</span>
+            <span>Main Admin Account ရှိသော Data များကို စစ်ဆေးနေပါသည်...</span>
           </div>
 
           <div id="orphanPhonesContainer" class="hidden space-y-2">
-            <p class="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Account မရှိဘဲ ကျန်နေသော ဖုန်းနံပါတ်များ</p>
-            <div id="orphanPhonesList" class="max-h-48 overflow-y-auto space-y-1.5 pr-1"></div>
+            <p class="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Main Admin မရှိဘဲ ကျန်နေသော ဖုန်းနံပါတ်များ (တစ်ခုချင်း သို့မဟုတ် အားလုံး ဖျက်နိုင်သည်)</p>
+            <div id="orphanPhonesList" class="max-h-56 overflow-y-auto space-y-1.5 pr-1"></div>
           </div>
 
           <button type="button" id="cleanupOrphansBtn" onclick="openOrphanCleanupModal()" disabled class="w-full py-2.5 px-4 bg-rose-600 hover:bg-rose-500 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white rounded-xl text-sm font-bold shadow-md shadow-rose-600/20 disabled:shadow-none transition flex items-center justify-center space-x-2">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
-            <span>အကောင့်မရှိသော Cloud Data များ Remove လုပ်မည်</span>
+            <span>Main Admin မရှိသော Data များအားလုံး Remove လုပ်မည်</span>
           </button>
         </div>
       </div>
@@ -1086,6 +1141,7 @@
     <input type="file" id="accountBackupFileInput" accept=".json,.gz,.json.gz,application/json,application/gzip,application/x-gzip" onchange="handleAccountBackupFileSelect(event)" class="hidden">
 
   </main>
+  </div><!-- END Full-Width App Shell Wrapper -->
 
   <!-- Edit User / Cashier Modal -->
   <div id="editModal" class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm hidden items-center justify-center p-4">
@@ -1298,8 +1354,12 @@
       </div>
       <div class="p-6 space-y-4">
         <div id="orphanCleanupModalMessage" class="text-sm text-slate-700 leading-relaxed"></div>
+        <label class="flex items-start space-x-2.5 bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 cursor-pointer">
+          <input type="checkbox" id="cleanupIncludeOrphanAccountsCheckbox" checked class="mt-0.5 rounded border-amber-300 text-rose-600 focus:ring-rose-500">
+          <span>Main Admin နှင့် ချိတ်ဆက်မှုမရှိသော Manager/Cashier အကောင့်များနှင့် Login Device Session များကိုပါ တစ်ပါတည်း ဖျက်သိမ်းမည်</span>
+        </label>
         <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-800">
-          <b>လုံခြုံမှု အာမခံချက်:</b> လက်ရှိ Account ရှိနေသော Voucher များ၊ ကုန်ပစ္စည်းများနှင့် ဆိုင် Data များကို တစ်ခုမျှ ဖျက်ဆီးမည်မဟုတ်ပါ။
+          <b>လုံခြုံမှု အာမခံချက်:</b> လက်ရှိ Main Admin နှင့် ချိတ်ဆက်ထားသော Voucher များ၊ ကုန်ပစ္စည်းများနှင့် ဆိုင် Data များကို တစ်ခုမျှ ဖျက်ဆီးမည်မဟုတ်ပါ။
         </div>
         <div class="pt-2 flex items-center justify-end space-x-2 border-t border-slate-100">
           <button type="button" onclick="closeOrphanCleanupModal()" class="px-4 py-2 border border-slate-300 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-50">မလုပ်တော့ပါ</button>
@@ -1449,6 +1509,8 @@
       return window.location.origin;
     })();
     let allUsers = [];
+    let orphanDeviceAccounts = [];
+    let deviceMonitorFilter = 'all';
     let currentFilter = 'all';
     let currentView = 'overview';
     let accountsSubTab = 'list';
@@ -1766,8 +1828,9 @@
       }
     }
 
-    // Slide-out Drawer Control
+    // Slide-out Drawer Control (Mobile & Tablet only; Desktop >= 1024px uses persistent sidebar)
     function toggleDrawer() {
+      if (window.innerWidth >= 1024) return;
       const drawer = document.getElementById('menuDrawer');
       const overlay = document.getElementById('drawerOverlay');
       if (!drawer || !overlay) return;
@@ -1810,11 +1873,20 @@
         const isActive = btn.getAttribute('data-view') === activeNav;
         const svg = btn.querySelector('svg');
         if (isActive) {
-          btn.className = 'drawer-link active w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition bg-indigo-600 text-white shadow-md shadow-indigo-500/25';
+          btn.className = 'drawer-link active w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition bg-indigo-600 text-white shadow-md shadow-indigo-500/25';
           if (svg) svg.classList.remove('text-slate-400');
         } else {
-          btn.className = 'drawer-link w-full flex items-center space-x-3 px-4 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900';
+          btn.className = 'drawer-link w-full flex items-center space-x-3 px-3.5 py-3 rounded-2xl text-sm font-semibold transition text-slate-600 hover:bg-slate-100 hover:text-slate-900';
           if (svg) svg.classList.add('text-slate-400');
+        }
+      });
+
+      document.querySelectorAll('.quick-nav-link').forEach(btn => {
+        const isActive = btn.getAttribute('data-view') === activeNav;
+        if (isActive) {
+          btn.className = 'quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-indigo-600 text-white shadow-sm';
+        } else {
+          btn.className = 'quick-nav-link shrink-0 md:shrink inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition bg-white text-slate-600 border border-slate-200 hover:bg-slate-100';
         }
       });
 
@@ -2027,17 +2099,19 @@
         if (usersRes.ok) {
           const data = await usersRes.json();
           allUsers = Array.isArray(data.users) ? data.users : [];
+          orphanDeviceAccounts = Array.isArray(data.orphanDeviceAccounts) ? data.orphanDeviceAccounts : [];
           renderUsers();
           updateCounts();
           populateShopSelectors();
           renderOverviewSnapshots();
-          const totalDevs = allUsers.reduce((sum, u) => {
+          const userDevs = allUsers.reduce((sum, u) => {
             const devs = Array.isArray(u.devices) ? u.devices.length : (u.device_id ? 1 : 0);
             const dets = Array.isArray(u.deviceDetails) ? u.deviceDetails.length : 0;
             return sum + Math.max(devs, dets, Number(u.deviceCount) || 0);
           }, 0);
+          const orphanDevs = orphanDeviceAccounts.reduce((sum, u) => sum + (Number(u.deviceCount) || (Array.isArray(u.deviceDetails) ? u.deviceDetails.length : 0)), 0);
           const accDevEl = document.getElementById('accTotalDevicesCount');
-          if (accDevEl) accDevEl.textContent = totalDevs;
+          if (accDevEl) accDevEl.textContent = userDevs + orphanDevs;
           if (currentView === 'accounts' && accountsSubTab === 'devices') renderDevicesView();
         } else {
           const errJson = await usersRes.json().catch(() => ({}));
@@ -2045,7 +2119,7 @@
             ? 'Server API Endpoint မတွေ့ပါ (VPS ပေါ်တွင် server.js အသစ်ကို တင်ပြီး pm2 restart ပြုလုပ်ပေးပါ)'
             : (errJson.message || `Server Error (HTTP ${usersRes.status})`);
           const errHtml = `<div class="py-10 px-4 text-center text-rose-600 text-xs font-semibold">${escapeHtml(errMsg)}</div>`;
-          if (tbody) tbody.innerHTML = `<tr><td colspan="7">${errHtml}</td></tr>`;
+          if (tbody) tbody.innerHTML = `<tr><td colspan="6">${errHtml}</td></tr>`;
           if (mobileContainer) mobileContainer.innerHTML = errHtml;
           showToast(errMsg, true);
         }
@@ -2089,7 +2163,7 @@
       } catch (err) {
         console.error('Fetch error:', err);
         const netHtml = `<div class="py-10 px-4 text-center text-rose-600 text-xs font-semibold">ဆာဗာနှင့် ချိတ်ဆက်၍မရပါ: ${escapeHtml(err.message)}</div>`;
-        if (tbody) tbody.innerHTML = `<tr><td colspan="7">${netHtml}</td></tr>`;
+        if (tbody) tbody.innerHTML = `<tr><td colspan="6">${netHtml}</td></tr>`;
         if (mobileContainer) mobileContainer.innerHTML = netHtml;
         showToast('ဆာဗာနှင့် ချိတ်ဆက်၍မရပါ: ' + err.message, true);
       }
@@ -2168,7 +2242,7 @@
             ကိုက်ညီသော Main Admin အကောင့် မရှိပါ
           </div>
         `;
-        tbody.innerHTML = `<tr><td colspan="7">${emptyHtml}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="6">${emptyHtml}</td></tr>`;
         if (mobileContainer) mobileContainer.innerHTML = emptyHtml;
         return;
       }
@@ -2229,13 +2303,9 @@
               </div>
 
               <div class="flex items-center justify-between gap-2 pt-1 border-t border-slate-100" onclick="event.stopPropagation()">
+                <span class="text-[11px] text-slate-400">Expiry: ${formatDate(u.expires_at)}</span>
                 <div class="flex items-center space-x-1">
-                  <button onclick="event.stopPropagation(); handleQuickRenew('${safePhone}', 7)" class="px-2 py-1 rounded bg-slate-100 text-slate-700 text-[11px] font-bold border border-slate-200">+7d</button>
-                  <button onclick="event.stopPropagation(); handleQuickRenew('${safePhone}', 30)" class="px-2 py-1 rounded bg-indigo-50 text-indigo-700 text-[11px] font-bold border border-indigo-200">+30d</button>
-                  <button onclick="event.stopPropagation(); handleQuickRenew('${safePhone}', 365)" class="px-2 py-1 rounded bg-emerald-50 text-emerald-700 text-[11px] font-bold border border-emerald-200">+1y</button>
-                </div>
-                <div class="flex items-center space-x-1">
-                  <button onclick="event.stopPropagation(); openAdminDetail('${safePhone}')" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold whitespace-nowrap">အသေးစိတ် →</button>
+                  <button onclick="event.stopPropagation(); openAdminDetail('${safePhone}')" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold whitespace-nowrap">အသေးစိတ် / သက်တမ်းတိုး →</button>
                   <button onclick="event.stopPropagation(); openEditModal('${safePhone}')" class="p-1.5 text-slate-500 hover:text-indigo-600 bg-slate-100 rounded-lg" title="ပြင်ဆင်မည်">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path></svg>
                   </button>
@@ -2328,22 +2398,6 @@
             <td class="py-4 px-4">
               <div class="text-xs text-slate-800 font-medium">${formatDate(u.expires_at)}</div>
               ${daysPill}
-            </td>
-            <td class="py-4 px-4" onclick="event.stopPropagation()">
-              <div class="flex items-center space-x-1">
-                <button onclick="event.stopPropagation(); handleQuickRenew('${safePhone}', 7)" title="+7 ရက် စမ်းသပ်ခွင့် / သက်တမ်းတိုး" class="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition border border-slate-200">
-                  +7d
-                </button>
-                <button onclick="event.stopPropagation(); handleQuickRenew('${safePhone}', 30)" title="+30 ရက် (၁ လ) တိုးမည်" class="px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition border border-indigo-200">
-                  +30d
-                </button>
-                <button onclick="event.stopPropagation(); handleQuickRenew('${safePhone}', 90)" title="+90 ရက် (၃ လ) တိုးမည်" class="px-2 py-1 rounded bg-purple-50 hover:bg-purple-100 text-purple-700 text-xs font-semibold transition border border-purple-200">
-                  +90d
-                </button>
-                <button onclick="event.stopPropagation(); handleQuickRenew('${safePhone}', 365)" title="+365 ရက် (၁ နှစ်) တိုးမည်" class="px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold transition border border-emerald-200">
-                  +1y
-                </button>
-              </div>
             </td>
             <td class="py-4 px-4 pr-6 text-right" onclick="event.stopPropagation()">
               <div class="inline-flex items-center space-x-1">
@@ -3467,80 +3521,394 @@
       `;
     }
 
-    // Render 5-Device Monitor View
+    function setDeviceMonitorFilter(mode) {
+      deviceMonitorFilter = ['all', 'logged_in', 'orphan'].includes(mode) ? mode : 'all';
+      const activeCls = 'px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white text-slate-900 shadow-sm';
+      const inactiveCls = 'px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-indigo-700';
+      const allBtn = document.getElementById('devFilterAllBtn');
+      const logBtn = document.getElementById('devFilterLoggedInBtn');
+      const orphBtn = document.getElementById('devFilterOrphanBtn');
+      if (allBtn) allBtn.className = deviceMonitorFilter === 'all' ? activeCls : inactiveCls;
+      if (logBtn) logBtn.className = deviceMonitorFilter === 'logged_in' ? activeCls : inactiveCls;
+      if (orphBtn) {
+        orphBtn.className = deviceMonitorFilter === 'orphan'
+          ? 'px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-600 text-white shadow-sm'
+          : 'px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-rose-700';
+      }
+      renderDevicesView();
+    }
+
+    function getAccountDeviceDetailsList(u) {
+      const devs = Array.isArray(u.devices) ? u.devices : (u.device_id ? [u.device_id] : []);
+      if (Array.isArray(u.deviceDetails) && u.deviceDetails.length > 0) {
+        return u.deviceDetails;
+      }
+      return devs.map(id => ({
+        deviceId: id,
+        model: u.lastLoginModel || 'Android Device',
+        firstLoginAt: u.lastLoginAt || 0,
+        lastLoginAt: u.lastLoginAt || 0,
+        lastSeenAt: u.lastLoginAt || 0
+      }));
+    }
+
+    async function handleRemoveSingleDevice(phoneNo, deviceId, modelLabel = '') {
+      const devLabel = modelLabel ? `${modelLabel} (${deviceId})` : deviceId;
+      if (!confirm(`ဖုန်းနံပါတ် ${phoneNo} မှ စက် [${devLabel}] ကို Device စာရင်းမှ ဖျက်သိမ်းမှာ သေချာပါသလား?`)) {
+        return;
+      }
+      try {
+        const res = await adminFetch(`${API_BASE}/api/admin/device/remove`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phoneNo, deviceId })
+        });
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showToast(data.message || 'Device ကို ဖျက်သိမ်းပြီးပါပြီ');
+          await fetchUsersAndStats();
+          if (currentView === 'adminDetail' && currentDetailAdminPhone) {
+            await loadAdminDetail(currentDetailAdminPhone, true);
+          }
+        } else {
+          showToast(data.message || 'Device ဖျက်၍ မရပါ', true);
+        }
+      } catch (err) {
+        showToast('Error: ' + err.message, true);
+      }
+    }
+
+    async function handleDeleteOrphanDeviceAccount(phoneNo, labelName = '', isInUsers = false) {
+      const desc = isInUsers
+        ? `Main Admin မရှိသော အကောင့် "${labelName || phoneNo}" (${phoneNo}) နှင့် Login ဝင်ထားသော Device များကို ဖျက်သိမ်းမှာ သေချာပါသလား?`
+        : `Main Admin အကောင့်မရှိတော့သော ဖုန်းနံပါတ် ${phoneNo} ၏ Login Device Session များကို ဖျက်သိမ်းမှာ သေချာပါသလား?`;
+      if (!confirm(desc)) return;
+
+      try {
+        const res = await adminFetch(`${API_BASE}/api/admin/device/remove`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phoneNo, deleteOrphanAccount: true })
+        });
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showToast(data.message || 'Main Admin မရှိသော Device ကို ဖျက်သိမ်းပြီးပါပြီ');
+          await fetchUsersAndStats();
+        } else {
+          showToast(data.message || 'ဖျက်၍ မရပါ', true);
+        }
+      } catch (err) {
+        showToast('Error: ' + err.message, true);
+      }
+    }
+
+    async function handleCleanupAllOrphanDevices() {
+      const usersList = allUsers || [];
+      const userMap = new Map(usersList.map(u => [u.phone_no, u]));
+      const orphanPhones = new Set();
+      for (const u of usersList) {
+        const roleUpper = (u.role || 'ADMIN').toUpperCase();
+        const hasMain = u.hasMainAdmin !== undefined ? Boolean(u.hasMainAdmin) : (roleUpper === 'ADMIN' || Boolean(u.admin_phone && userMap.has(u.admin_phone)));
+        if (!hasMain) orphanPhones.add(u.phone_no);
+      }
+      for (const o of (orphanDeviceAccounts || [])) {
+        if (o.phone_no) orphanPhones.add(o.phone_no);
+      }
+      const list = Array.from(orphanPhones);
+      if (list.length === 0) {
+        showToast('Main Admin မရှိဘဲ ဝင်ထားသော ဖုန်းမရှိပါ');
+        return;
+      }
+      if (!confirm(`Main Admin အကောင့်မရှိဘဲ ဝင်ထားသော ဖုန်း/အကောင့် (${list.length}) ခုနှင့် ၎င်းတို့၏ Device များအားလုံးကို ဖျက်သိမ်းမှာ သေချာပါသလား?`)) {
+        return;
+      }
+      try {
+        const res = await adminFetch(`${API_BASE}/api/admin/orphans/cleanup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phones: list, includeOrphanAccounts: true })
+        });
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showToast(data.message || 'Main Admin မရှိသော Device များအားလုံးကို ဖျက်ပြီးပါပြီ');
+          await fetchUsersAndStats();
+        } else {
+          showToast(data.message || 'ဖျက်၍ မရပါ', true);
+        }
+      } catch (err) {
+        showToast('Error: ' + err.message, true);
+      }
+    }
+
+    // Render Main-Admin-Grouped Device Monitor View (with Admin / Manager / Cashier tags + Orphan Device Removal)
     function renderDevicesView() {
       const container = document.getElementById('devicesContainer');
+      const orphanSection = document.getElementById('orphanDevicesSection');
       if (!container) return;
-      const q = (document.getElementById('deviceSearchInput')?.value || '').trim().toLowerCase();
-      const filtered = (allUsers || []).filter(u => {
-        if (!q) return true;
-        const devs = Array.isArray(u.devices) ? u.devices.join(' ') : (u.device_id || '');
-        const detailsStr = Array.isArray(u.deviceDetails) ? u.deviceDetails.map(d => `${d.model || ''} ${d.deviceId || ''}`).join(' ') : '';
-        return `${u.business_name || ''} ${u.phone_no || ''} ${u.username || ''} ${u.lastLoginModel || ''} ${devs} ${detailsStr}`.toLowerCase().includes(q);
-      });
 
-      if (filtered.length === 0) {
-        container.innerHTML = `<div class="col-span-full py-12 text-center text-slate-400">ကိုက်ညီသော အကောင့် / စက် မတွေ့ပါ</div>`;
+      const q = (document.getElementById('deviceSearchInput')?.value || '').trim().toLowerCase();
+      const usersList = allUsers || [];
+      const userByPhone = new Map(usersList.map(u => [u.phone_no, u]));
+
+      // Cycle-safe client-side root Main Admin resolver (fallback if backend field absent)
+      function resolveRootAdmin(u) {
+        if (u.rootAdminPhone && userByPhone.has(u.rootAdminPhone)) {
+          return userByPhone.get(u.rootAdminPhone);
+        }
+        let cur = u;
+        const visited = new Set();
+        while (cur && !visited.has(cur.phone_no)) {
+          visited.add(cur.phone_no);
+          const r = (cur.role || 'ADMIN').toUpperCase();
+          if (r === 'ADMIN') return cur;
+          if (!cur.admin_phone) return null;
+          cur = userByPhone.get(cur.admin_phone) || null;
+        }
+        return null;
+      }
+
+      const mainAdminGroups = new Map();
+      const orphanAccountsList = [];
+
+      // Initialize groups for all Main Admins
+      for (const u of usersList) {
+        if ((u.role || 'ADMIN').toUpperCase() === 'ADMIN') {
+          mainAdminGroups.set(u.phone_no, {
+            mainAdmin: u,
+            accounts: [u]
+          });
+        }
+      }
+
+      // Assign Managers and Cashiers under their Main Admin, or mark as Orphan if no Main Admin exists
+      for (const u of usersList) {
+        const roleUpper = (u.role || 'ADMIN').toUpperCase();
+        if (roleUpper === 'ADMIN') continue;
+        const root = resolveRootAdmin(u);
+        if (root && mainAdminGroups.has(root.phone_no)) {
+          mainAdminGroups.get(root.phone_no).accounts.push(u);
+        } else {
+          orphanAccountsList.push({ ...u, isInUsers: true });
+        }
+      }
+
+      // Append session-only orphans (phones in user_sessions without any users row)
+      for (const sessAcc of (orphanDeviceAccounts || [])) {
+        if (!userByPhone.has(sessAcc.phone_no)) {
+          orphanAccountsList.push({ ...sessAcc, isInUsers: false });
+        }
+      }
+
+      const orphanBadge = document.getElementById('devOrphanCountBadge');
+      if (orphanBadge) orphanBadge.textContent = orphanAccountsList.length;
+
+      const matchesSearchAccount = (acc) => {
+        if (!q) return true;
+        const dets = getAccountDeviceDetailsList(acc);
+        const detStr = dets.map(d => `${d.model || ''} ${d.deviceId || ''}`).join(' ');
+        return `${acc.business_name || ''} ${acc.username || ''} ${acc.phone_no || ''} ${acc.role || ''} ${acc.lastLoginModel || ''} ${detStr}`.toLowerCase().includes(q);
+      };
+
+      // Render Orphaned / No-Main-Admin Devices Section
+      if (orphanSection) {
+        const filteredOrphans = orphanAccountsList.filter(matchesSearchAccount);
+        if (filteredOrphans.length > 0 && deviceMonitorFilter !== 'logged_in') {
+          orphanSection.classList.remove('hidden');
+          orphanSection.innerHTML = `
+            <div class="bg-rose-50/80 border border-rose-200 rounded-2xl p-5 space-y-4">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 class="text-sm font-extrabold text-rose-900 flex items-center space-x-2">
+                    <span>Main Admin အကောင့်မရှိဘဲ Login ဝင်ထားသော ဖုန်းများ</span>
+                    <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-600 text-white">${filteredOrphans.length} ခု</span>
+                  </h3>
+                  <p class="text-xs text-rose-700 mt-0.5">Main Admin အကောင့် ပျက်သွားပြီး ကျန်နေသော Manager / Cashier / Session Device များဖြစ်ပါသည်။</p>
+                </div>
+                <button type="button" onclick="handleCleanupAllOrphanDevices()" class="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-sm transition shrink-0">
+                  Main Admin မရှိသော ဖုန်းအားလုံး ဖျက်မည်
+                </button>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                ${filteredOrphans.map(o => {
+                  const dets = getAccountDeviceDetailsList(o);
+                  const safePhone = escapeJs(o.phone_no);
+                  const safeName = escapeJs(o.username || o.phone_no);
+                  const rUpper = (o.role || 'ORPHAN').toUpperCase();
+                  const tagText = rUpper === 'MANAGER' ? 'UNLINKED MANAGER' : (rUpper === 'CASHIER' ? 'UNLINKED CASHIER' : 'NO ACCOUNT SESSION');
+                  return `
+                    <div class="bg-white rounded-xl border border-rose-200 p-4 space-y-3 shadow-sm">
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="min-w-0">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="font-bold text-slate-900 text-xs">${escapeHtml(o.username || 'Unknown')}</span>
+                            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200">${tagText}</span>
+                          </div>
+                          <div class="font-mono text-xs text-slate-600 mt-0.5">${escapeHtml(o.phone_no)}</div>
+                          ${o.admin_phone ? `<div class="text-[11px] text-rose-600">Old Admin Ref: <span class="font-mono">${escapeHtml(o.admin_phone)}</span> (မရှိတော့ပါ)</div>` : ''}
+                        </div>
+                        <button type="button" onclick="handleDeleteOrphanDeviceAccount('${safePhone}', '${safeName}', ${o.isInUsers ? 'true' : 'false'})" class="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold shrink-0 transition">
+                          ဖျက်မည်
+                        </button>
+                      </div>
+                      <div class="space-y-1.5">
+                        ${dets.length === 0 ? `<div class="text-[11px] text-slate-400 italic">Device ID မရှိသော ကျန်အကောင့်</div>` : dets.map((d, idx) => `
+                          <div class="flex items-center justify-between gap-2 bg-rose-50/50 border border-rose-100 rounded-lg px-2.5 py-1.5 text-[11px]">
+                            <div class="min-w-0">
+                              <div class="font-semibold text-slate-800 truncate">#${idx + 1} · ${escapeHtml(d.model || 'Android Device')}</div>
+                              <div class="font-mono text-[10px] text-slate-500 truncate">${escapeHtml(d.deviceId)} · ${d.lastLoginAt > 0 ? formatDate(d.lastLoginAt) : '-'}</div>
+                            </div>
+                            <button type="button" onclick="handleRemoveSingleDevice('${safePhone}', '${escapeJs(d.deviceId)}', '${escapeJs(d.model || '')}')" title="ဤစက်ကိုသာ ဖယ်ရှားမည်" class="px-2 py-1 rounded bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-bold shrink-0">
+                              ✕
+                            </button>
+                          </div>
+                        `).join('')}
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `;
+        } else {
+          orphanSection.classList.add('hidden');
+          orphanSection.innerHTML = '';
+        }
+      }
+
+      if (deviceMonitorFilter === 'orphan') {
+        if (orphanAccountsList.filter(matchesSearchAccount).length === 0) {
+          container.innerHTML = `<div class="col-span-full py-12 text-center text-slate-400 text-sm">Main Admin အကောင့်မရှိဘဲ Login ဝင်ထားသော ဖုန်းမရှိပါ ✓</div>`;
+        } else {
+          container.innerHTML = '';
+        }
         return;
       }
 
-      container.innerHTML = filtered.map(u => {
-        const devs = Array.isArray(u.devices) ? u.devices : (u.device_id ? [u.device_id] : []);
-        const details = Array.isArray(u.deviceDetails) && u.deviceDetails.length > 0
-          ? u.deviceDetails
-          : devs.map(id => ({ deviceId: id, model: u.lastLoginModel || 'Android Device', firstLoginAt: u.lastLoginAt || 0, lastLoginAt: u.lastLoginAt || 0, lastSeenAt: u.lastLoginAt || 0 }));
-        const devCount = Math.max(devs.length, details.length);
-        const maxDevs = u.maxDevices || 5;
-        const roleUpper = (u.role || 'ADMIN').toUpperCase();
-        const isCashier = roleUpper === 'CASHIER';
-        const isManager = roleUpper === 'MANAGER';
-        const roleBadgeClass = isCashier
-          ? 'bg-emerald-50 text-emerald-700'
-          : (isManager ? 'bg-purple-50 text-purple-700' : 'bg-indigo-50 text-indigo-700');
-        const safePhone = escapeJs(u.phone_no);
+      const groupsArr = Array.from(mainAdminGroups.values()).filter(grp => {
+        const ma = grp.mainAdmin;
+        const anyMatch = matchesSearchAccount(ma) || grp.accounts.some(matchesSearchAccount);
+        if (!anyMatch) return false;
+        if (deviceMonitorFilter === 'logged_in') {
+          return grp.accounts.some(a => getAccountDeviceDetailsList(a).length > 0);
+        }
+        return true;
+      });
+
+      if (groupsArr.length === 0) {
+        container.innerHTML = `<div class="col-span-full py-12 text-center text-slate-400">ကိုက်ညီသော Main Admin / Device မတွေ့ပါ</div>`;
+        return;
+      }
+
+      container.innerHTML = groupsArr.map(grp => {
+        const ma = grp.mainAdmin;
+        const safeMaPhone = escapeJs(ma.phone_no);
+        const roleOrder = { ADMIN: 0, MANAGER: 1, CASHIER: 2 };
+        const sortedAccounts = [...grp.accounts].sort((a, b) => {
+          const ra = roleOrder[(a.role || 'ADMIN').toUpperCase()] ?? 9;
+          const rb = roleOrder[(b.role || 'ADMIN').toUpperCase()] ?? 9;
+          if (ra !== rb) return ra - rb;
+          return (a.username || '').localeCompare(b.username || '');
+        });
+
+        const totalGroupDevices = sortedAccounts.reduce((sum, acc) => sum + getAccountDeviceDetailsList(acc).length, 0);
+        const adminCount = sortedAccounts.filter(a => (a.role || 'ADMIN').toUpperCase() === 'ADMIN').length;
+        const mgrCount = sortedAccounts.filter(a => (a.role || '').toUpperCase() === 'MANAGER').length;
+        const cashierCount = sortedAccounts.filter(a => (a.role || '').toUpperCase() === 'CASHIER').length;
+
+        const accountBlocksHtml = sortedAccounts.map(acc => {
+          const rUpper = (acc.role || 'ADMIN').toUpperCase();
+          const dets = getAccountDeviceDetailsList(acc);
+          const devCount = dets.length;
+          const maxDevs = acc.maxDevices || 5;
+          const safeAccPhone = escapeJs(acc.phone_no);
+
+          let tagHtml = '';
+          let blockBorder = 'border-slate-200 bg-slate-50/60';
+          if (rUpper === 'ADMIN') {
+            tagHtml = `<span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-indigo-100 text-indigo-800 border border-indigo-200 uppercase">ADMIN ACCOUNT</span>`;
+            blockBorder = 'border-indigo-200/80 bg-indigo-50/30';
+          } else if (rUpper === 'MANAGER') {
+            tagHtml = `<span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-purple-100 text-purple-800 border border-purple-200 uppercase">MANAGER ACCOUNT</span>`;
+            blockBorder = 'border-purple-200/80 bg-purple-50/30';
+          } else {
+            tagHtml = `<span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200 uppercase">CASHIER ACCOUNT</span>`;
+            blockBorder = 'border-emerald-200/80 bg-emerald-50/30';
+          }
+
+          return `
+            <div class="rounded-xl border ${blockBorder} p-3.5 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                  ${tagHtml}
+                  <span class="font-bold text-slate-900 text-xs">${escapeHtml(acc.username || 'User')}</span>
+                  <span class="font-mono text-[11px] text-slate-500">(${escapeHtml(acc.phone_no)})</span>
+                  ${rUpper === 'MANAGER' && acc.business_name ? `<span class="text-[11px] text-purple-700 font-semibold">· ${escapeHtml(acc.business_name)}</span>` : ''}
+                </div>
+                <div class="flex items-center space-x-2 shrink-0">
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${devCount >= maxDevs ? 'bg-amber-100 text-amber-800' : 'bg-white border border-slate-200 text-slate-700'}">
+                    ${devCount} / ${maxDevs} Devices
+                  </span>
+                  ${devCount > 0 ? `<button type="button" onclick="handleResetDevices('${safeAccPhone}')" class="text-[11px] font-bold text-rose-600 hover:underline">Reset</button>` : ''}
+                </div>
+              </div>
+
+              ${dets.length === 0 ? `
+                <p class="text-[11px] text-slate-400 italic pl-1">Login ဝင်ထားသော Device မရှိသေးပါ</p>
+              ` : `
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  ${dets.map((d, idx) => `
+                    <div class="bg-white border border-slate-200/90 rounded-xl px-3 py-2 text-xs space-y-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center space-x-1.5 min-w-0">
+                          <span class="w-5 h-5 rounded-md bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-[10px] shrink-0">#${idx + 1}</span>
+                          <span class="font-bold text-slate-800 truncate">${escapeHtml(d.model || 'Android Device')}</span>
+                        </div>
+                        <button type="button" onclick="handleRemoveSingleDevice('${safeAccPhone}', '${escapeJs(d.deviceId)}', '${escapeJs(d.model || '')}')" title="ဤစက်ကို Device စာရင်းမှ ဖျက်မည်" class="px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-600 text-[10px] font-bold border border-rose-200 shrink-0 transition">
+                          ဖျက်
+                        </button>
+                      </div>
+                      <div class="flex items-center justify-between text-[10px] text-slate-500 pl-6 gap-2">
+                        <span class="font-mono truncate" title="${escapeHtml(d.deviceId)}">${escapeHtml(d.deviceId)}</span>
+                        <span class="shrink-0">${d.lastLoginAt > 0 ? formatDate(d.lastLoginAt) : '-'}</span>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          `;
+        }).join('');
 
         return `
-          <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 space-y-4">
-            <div class="flex items-center justify-between">
-              <div>
-                <div class="flex items-center space-x-1.5">
-                  <h4 class="font-bold text-slate-900 text-sm">${escapeHtml(u.business_name || 'UN POS Store')}</h4>
-                  <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${roleBadgeClass}">${roleUpper}</span>
+          <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
+            <div class="px-5 py-4 bg-gradient-to-r from-slate-50 to-indigo-50/40 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center space-x-3 min-w-0 cursor-pointer" onclick="openAdminDetail('${safeMaPhone}')">
+                <div class="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-sm shrink-0">
+                  ${escapeHtml((ma.username || ma.business_name || 'A').charAt(0).toUpperCase())}
                 </div>
-                <p class="text-xs text-slate-500 font-mono">${escapeHtml(u.phone_no)} (${escapeHtml(u.username)})</p>
-                <p class="text-[11px] text-slate-400 mt-0.5">Last Login: ${u.lastLoginAt > 0 ? formatDate(u.lastLoginAt) : 'မရှိသေးပါ'}</p>
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <h4 class="font-extrabold text-slate-900 text-sm truncate hover:text-indigo-700">${escapeHtml(ma.username || 'Main Admin')}</h4>
+                    ${ma.business_name ? `<span class="text-xs font-semibold text-indigo-700 truncate">(${escapeHtml(ma.business_name)})</span>` : ''}
+                  </div>
+                  <p class="text-xs text-slate-600 font-mono mt-0.5">${escapeHtml(ma.phone_no)}</p>
+                </div>
               </div>
-              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold ${devCount >= maxDevs ? 'bg-amber-100 text-amber-800' : 'bg-indigo-50 text-indigo-700'}">
-                ${devCount} / ${maxDevs} Devices
-              </span>
+              <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                <span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-indigo-600 text-white">
+                  Total ${totalGroupDevices} Devices
+                </span>
+                <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white border border-slate-200 text-slate-600">
+                  ${adminCount} Admin · ${mgrCount} Mgr · ${cashierCount} Cashier
+                </span>
+              </div>
             </div>
 
-            <div class="space-y-2">
-              <p class="text-xs font-semibold text-slate-400 uppercase tracking-wider">ချိတ်ဆက်ထားသော စက်များ:</p>
-              ${details.length === 0 ? `
-                <p class="text-xs text-slate-400 italic">စက်ချိတ်ဆက်ထားခြင်း မရှိသေးပါ</p>
-              ` : details.map((d, idx) => `
-                <div class="bg-slate-50 border border-slate-100 rounded-xl px-3 py-2 text-xs space-y-1">
-                  <div class="flex items-center justify-between">
-                    <div class="flex items-center space-x-2 min-w-0">
-                      <span class="w-5 h-5 rounded-md bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-[10px] shrink-0">#${idx + 1}</span>
-                      <span class="font-bold text-slate-800 truncate">${escapeHtml(d.model || 'Android Device')}</span>
-                    </div>
-                    <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0" title="Active"></span>
-                  </div>
-                  <div class="flex items-center justify-between text-[11px] text-slate-500 pl-7">
-                    <span class="font-mono truncate max-w-[140px]" title="${escapeHtml(d.deviceId)}">${escapeHtml(d.deviceId)}</span>
-                    <span>${d.lastLoginAt > 0 ? formatDate(d.lastLoginAt) : '-'}</span>
-                  </div>
-                </div>
-              `).join('')}
-            </div>
-
-            <div class="pt-2 border-t border-slate-100 flex items-center justify-between">
-              <span class="text-xs text-slate-400">${(isCashier || isManager) ? `Admin: <b class="font-mono">${escapeHtml(u.admin_phone || '-')}</b>` : `Total Vouchers: <b>${u.vouchersCount || 0}</b>`}</span>
-              <button onclick="handleResetDevices('${safePhone}')" class="text-xs font-semibold text-rose-600 hover:text-rose-700 hover:underline">
-                စက်အားလုံး Reset မည်
-              </button>
+            <div class="p-4 space-y-3">
+              ${accountBlocksHtml}
             </div>
           </div>
         `;
@@ -4014,9 +4382,10 @@
 
     // Fetch and display Cloud Products (Stock Reconciliation)
     function setProductStockFilter(mode) {
-      productStockFilter = mode === 'low' ? 'low' : 'all';
+      productStockFilter = ['all', 'low', 'orphan'].includes(mode) ? mode : 'all';
       const allBtn = document.getElementById('prodFilterAllBtn');
       const lowBtn = document.getElementById('prodFilterLowBtn');
+      const orphanBtn = document.getElementById('prodFilterOrphanBtn');
       if (allBtn) {
         allBtn.className = productStockFilter === 'all'
           ? 'px-3 py-1 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-sm'
@@ -4027,7 +4396,64 @@
           ? 'px-3 py-1 rounded-lg text-xs font-bold bg-rose-600 text-white shadow-sm'
           : 'px-3 py-1 rounded-lg text-xs font-bold text-slate-600 hover:text-rose-600';
       }
+      if (orphanBtn) {
+        orphanBtn.className = productStockFilter === 'orphan'
+          ? 'px-3 py-1 rounded-lg text-xs font-bold bg-rose-700 text-white shadow-sm'
+          : 'px-3 py-1 rounded-lg text-xs font-bold text-slate-600 hover:text-rose-700';
+      }
       renderCloudProductsTable();
+    }
+
+    async function deleteSingleOrphanProduct(idx) {
+      const p = cloudProductsCache[idx];
+      if (!p) return;
+      if (!confirm(`Main Admin မရှိသော ကုန်ပစ္စည်း "${p.name || '-'}" (${p.ownerPhone || 'empty'}) ကို ဖျက်မှာ သေချာပါသလား?`)) return;
+      try {
+        const res = await adminFetch(`${API_BASE}/api/admin/product/delete-orphan`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userPhone: p.ownerPhone || '', productKey: p.productKey || '' })
+        });
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showToast(data.message || 'ကုန်ပစ္စည်းကို ဖျက်ပြီးပါပြီ');
+          await fetchCloudProducts();
+        } else {
+          showToast(data.message || 'ဖျက်၍ မရပါ', true);
+        }
+      } catch (err) {
+        showToast('Error: ' + err.message, true);
+      }
+    }
+
+    async function cleanupOrphanProductsDirect() {
+      const orphanProds = (cloudProductsCache || []).filter(p => p.hasMainAdmin === false || p.hasAccount === false);
+      if (orphanProds.length === 0) {
+        showToast('Main Admin မရှိသော ကုန်ပစ္စည်း မရှိပါ');
+        return;
+      }
+      if (!confirm(`Main Admin အကောင့်မရှိသော / ချိတ်ဆက်မှုမရှိသော ကုန်ပစ္စည်း (${orphanProds.length}) မျိုးနှင့် ၎င်းတို့၏ ဆက်စပ် Cloud Data များကို ဖျက်သိမ်းမှာ သေချာပါသလား? (Main Admin ရှိသော ဆိုင် Data များကို မဖျက်ပါ)`)) {
+        return;
+      }
+      try {
+        const res = await adminFetch(`${API_BASE}/api/admin/orphans/cleanup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ includeOrphanAccounts: true })
+        });
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showToast(data.message || 'Main Admin မရှိသော Data များ ဖျက်ပြီးပါပြီ');
+          if (productStockFilter === 'orphan') setProductStockFilter('all');
+          await Promise.all([fetchCloudProducts(), fetchUsersAndStats()]);
+        } else {
+          showToast(data.message || 'ဖျက်၍ မရပါ', true);
+        }
+      } catch (err) {
+        showToast('Error: ' + err.message, true);
+      }
     }
 
     async function fetchCloudProducts() {
@@ -4055,15 +4481,28 @@
       const lowCount = list.filter(p => (Number(p.quantity) || 0) <= (Number(p.alertQuantity) || 0)).length;
       const multiCount = list.filter(p => normalizeProductUnitPrices(p).length > 0).length;
       const imgCount = list.filter(p => Boolean(resolveCloudImageUrl(p.imageUri || p.image_uri))).length;
+      const orphanProductsCount = list.filter(p => p.hasMainAdmin === false || p.hasAccount === false).length;
 
       const kpiT = document.getElementById('prodKpiTotal');
       const kpiL = document.getElementById('prodKpiLow');
       const kpiM = document.getElementById('prodKpiMulti');
       const kpiI = document.getElementById('prodKpiImages');
+      const orphBadge = document.getElementById('prodOrphanBadgeCount');
+      const orphBanner = document.getElementById('productsOrphanBanner');
+      const orphBannerText = document.getElementById('productsOrphanBannerText');
       if (kpiT) kpiT.textContent = list.length.toLocaleString();
       if (kpiL) kpiL.textContent = lowCount.toLocaleString();
       if (kpiM) kpiM.textContent = multiCount.toLocaleString();
       if (kpiI) kpiI.textContent = imgCount.toLocaleString();
+      if (orphBadge) orphBadge.textContent = orphanProductsCount.toLocaleString();
+      if (orphBanner && orphBannerText) {
+        if (orphanProductsCount > 0) {
+          orphBanner.classList.remove('hidden');
+          orphBannerText.innerHTML = `<b>Main Admin မရှိသော ကုန်ပစ္စည်း (${orphanProductsCount.toLocaleString()}) မျိုး တွေ့ရှိပါသည်:</b> Main Admin အကောင့်မရှိဘဲ (သို့မဟုတ်) Main Admin နှင့် ချိတ်ဆက်မှုမရှိဘဲ ကျန်နေသော ကုန်ပစ္စည်းများဖြစ်ပါသည်။ <b>Database &amp; Backups</b> မှလည်းကောင်း ဤနေရာမှလည်းကောင်း ဖျက်သိမ်းနိုင်ပါသည်။`;
+        } else {
+          orphBanner.classList.add('hidden');
+        }
+      }
 
       const q = (document.getElementById('productSearchInput')?.value || '').trim().toLowerCase();
       const shopPhone = document.getElementById('productShopFilter')?.value || '';
@@ -4071,9 +4510,11 @@
       const filtered = list.filter(p => {
         if (shopPhone && p.ownerPhone !== shopPhone) return false;
         const qty = Number(p.quantity) || 0;
+        const isOrphan = p.hasMainAdmin === false || p.hasAccount === false;
         if (productStockFilter === 'low' && qty > (Number(p.alertQuantity) || 0)) return false;
+        if (productStockFilter === 'orphan' && !isOrphan) return false;
         if (!q) return true;
-        const text = `${p.name || ''} ${p.groupName || p.group_name || ''} ${p.barcode || ''} ${p.ownerShop || ''} ${p.ownerPhone || ''}`.toLowerCase();
+        const text = `${p.name || ''} ${p.groupName || p.group_name || ''} ${p.barcode || ''} ${p.ownerShop || ''} ${p.ownerPhone || ''} ${p.mainAdminPhone || ''}`.toLowerCase();
         return text.includes(q);
       });
 
@@ -4090,8 +4531,14 @@
         const imgClick = `openProductImageModalFromStock(${idx})`;
         const unitEditClick = `openProductUnitModalFromStock(${idx})`;
         const expandId = `stockMuRow_${idx}`;
+        const isOrphan = p.hasMainAdmin === false || p.hasAccount === false;
+        const ownerBadge = !p.hasAccount
+          ? `<div class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200 mb-0.5">အကောင့်မရှိတော့ပါ</div>`
+          : (p.hasMainAdmin === false
+              ? `<div class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200 mb-0.5">Main Admin မရှိ (${escapeHtml(p.ownerRole || 'UNLINKED')})</div>`
+              : `<div class="font-medium text-slate-800">${escapeHtml(p.ownerShop || '-')}</div>`);
         return `
-          <tr class="hover:bg-slate-50/80 transition ${p.hasAccount === false ? 'bg-rose-50/40' : ''}">
+          <tr class="hover:bg-slate-50/80 transition ${isOrphan ? 'bg-rose-50/40' : ''}">
             <td class="py-3 px-4 pl-6">
               <div class="flex items-center space-x-2.5">
                 ${renderProductThumbHtml(p, imgClick)}
@@ -4099,10 +4546,8 @@
               </div>
             </td>
             <td class="py-3 px-4 text-xs">
-              ${p.hasAccount === false
-                ? `<div class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200 mb-0.5">အကောင့်မရှိတော့ပါ</div>`
-                : `<div class="font-medium text-slate-800">${escapeHtml(p.ownerShop || '-')}</div>`}
-              <div class="text-slate-400 font-mono">${escapeHtml(p.ownerPhone || '')}</div>
+              ${ownerBadge}
+              <div class="text-slate-400 font-mono">${escapeHtml(p.ownerPhone || '(empty)')}</div>
             </td>
             <td class="py-3 px-4 text-xs text-slate-600">${escapeHtml(p.groupName || p.group_name || 'Default')}</td>
             <td class="py-3 px-4 text-xs font-bold ${qty <= (p.alertQuantity || 0) ? 'text-rose-600' : 'text-emerald-700'}">
@@ -4119,6 +4564,7 @@
                 <button type="button" onclick="${unitEditClick}" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold whitespace-nowrap">
                   ယူနစ်ပြင်/ထည့်
                 </button>
+                ${isOrphan && p.productKey ? `<button type="button" onclick="deleteSingleOrphanProduct(${idx})" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold whitespace-nowrap">ဖျက်မည်</button>` : ''}
               </div>
             </td>
           </tr>
@@ -4811,12 +5257,13 @@
       }
     }
 
-    // Scan Orphaned Cloud Data (Settings View)
+    // Scan Orphaned / No-Main-Admin Cloud Data (Database & Backups View)
     async function loadOrphanSummary() {
       const banner = document.getElementById('orphanScanBanner');
       const vEl = document.getElementById('orphanVouchersCount');
       const pEl = document.getElementById('orphanProductsCount');
       const oEl = document.getElementById('orphanOthersCount');
+      const aEl = document.getElementById('orphanAccountsDevicesCount');
       const tEl = document.getElementById('orphanTotalCount');
       const protEl = document.getElementById('protectedValidSummary');
       const phonesWrap = document.getElementById('orphanPhonesContainer');
@@ -4824,7 +5271,7 @@
       const btn = document.getElementById('cleanupOrphansBtn');
 
       banner.className = 'rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600';
-      banner.textContent = 'Database ထဲမှ Account မရှိဘဲ ကျန်နေသော Cloud Data များကို စစ်ဆေးနေပါသည်...';
+      banner.textContent = 'Database ထဲမှ Main Admin မရှိဘဲ ကျန်နေသော Cloud Data နှင့် Device များကို စစ်ဆေးနေပါသည်...';
       btn.disabled = true;
 
       try {
@@ -4837,38 +5284,52 @@
 
         latestOrphanReport = data;
         const s = data.summary || {};
-        const total = Number(data.totalOrphanRows) || 0;
+        const totalRows = Number(data.totalOrphanRows) || 0;
+        const orphanAccs = Number(data.orphanSubAccountsCount ?? s.orphanAccounts) || 0;
+        const orphanDevs = Number(s.orphanDevices ?? data.orphanSessionsCount) || 0;
+        const orphanPhones = data.orphanPhones || [];
+        const hasAnythingToClean = totalRows > 0 || orphanAccs > 0 || orphanDevs > 0 || orphanPhones.length > 0;
         const validVouchers = Number(data.protectedValid?.vouchers) || 0;
         const validProducts = Number(data.protectedValid?.products) || 0;
 
         vEl.textContent = (Number(s.vouchers) || 0).toLocaleString();
         pEl.textContent = (Number(s.products) || 0).toLocaleString();
         oEl.textContent = (Number(s.others) || 0).toLocaleString();
-        tEl.textContent = total.toLocaleString();
+        if (aEl) aEl.textContent = `${orphanAccs} Acc / ${orphanDevs} Dev`;
+        tEl.textContent = totalRows.toLocaleString();
 
         protEl.innerHTML = `
           <svg class="w-4 h-4 shrink-0 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
-          <span>လက်ရှိ Account ရှိသော <b>Voucher (${validVouchers.toLocaleString()})</b> ခု နှင့် <b>ကုန်ပစ္စည်း (${validProducts.toLocaleString()})</b> ခုကို မဖျက်ဘဲ ထိန်းသိမ်းထားပါမည်။</span>
+          <span>Main Admin ရှိသော <b>Voucher (${validVouchers.toLocaleString()})</b> ခု နှင့် <b>ကုန်ပစ္စည်း (${validProducts.toLocaleString()})</b> ခုကို မဖျက်ဘဲ ထိန်းသိမ်းထားပါမည်။</span>
         `;
 
-        const orphanPhones = data.orphanPhones || [];
-        if (total === 0) {
+        if (!hasAnythingToClean) {
           banner.className = 'rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800 font-medium';
-          banner.textContent = 'အကောင့်မရှိဘဲ ကျန်နေသော Cloud Data မရှိပါ။ Database သန့်ရှင်းပါသည်။';
+          banner.textContent = 'Main Admin မရှိဘဲ ကျန်နေသော Cloud Data / Account / Device မရှိပါ။ Database သန့်ရှင်းပါသည်။';
           phonesWrap.classList.add('hidden');
           phonesList.innerHTML = '';
           btn.disabled = true;
         } else {
           banner.className = 'rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 font-medium';
-          banner.textContent = `Account မရှိတော့သော ဖုန်းနံပါတ် (${orphanPhones.length}) ခုမှ Cloud Data စုစုပေါင်း (${total.toLocaleString()}) ခု ကျန်ရှိနေသည်ကို တွေ့ရှိပါသည်။`;
+          banner.textContent = `Main Admin မရှိသော ဖုန်းနံပါတ် (${orphanPhones.length}) ခုမှ Cloud Data (${totalRows.toLocaleString()}) ခု၊ Unlinked Account (${orphanAccs}) ခု နှင့် Device (${orphanDevs}) ခု တွေ့ရှိပါသည်။`;
           phonesWrap.classList.remove('hidden');
           phonesList.innerHTML = orphanPhones.map(item => `
-            <div class="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs">
+            <div class="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs">
               <div class="min-w-0">
-                <div class="font-mono font-bold text-slate-800">${escapeHtml(item.phone)}</div>
-                <div class="text-[11px] text-slate-500">Vouchers: ${Number(item.vouchers) || 0} • Products: ${Number(item.products) || 0} • Others: ${Number(item.others) || 0}</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-mono font-bold text-slate-800">${escapeHtml(item.phone)}</span>
+                  ${item.reason ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">${escapeHtml(item.reason)}</span>` : ''}
+                </div>
+                <div class="text-[11px] text-slate-500 mt-0.5">
+                  Vouchers: ${Number(item.vouchers) || 0} • Products: ${Number(item.products) || 0} • Others: ${Number(item.others) || 0} • Devices: ${Number(item.devices) || 0}
+                </div>
               </div>
-              <span class="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700">${(Number(item.total) || 0).toLocaleString()} rows</span>
+              <div class="flex items-center space-x-2 shrink-0">
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700">${(Number(item.total) || 0).toLocaleString()} rows</span>
+                <button type="button" onclick="cleanupSingleOrphanPhone('${escapeJs(item.phone)}')" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold transition">
+                  ဖျက်မည်
+                </button>
+              </div>
             </div>
           `).join('');
           btn.disabled = false;
@@ -4881,19 +5342,47 @@
       }
     }
 
-    function openOrphanCleanupModal() {
-      if (!latestOrphanReport || !latestOrphanReport.totalOrphanRows) {
-        showToast('ဖျက်စရာ အကောင့်မရှိသော Cloud Data မရှိပါ');
+    async function cleanupSingleOrphanPhone(phone) {
+      if (!phone) return;
+      if (!confirm(`Main Admin မရှိသော "${phone}" ၏ ကုန်ပစ္စည်း၊ Voucher၊ Cloud Data နှင့် Device/Account အားလုံးကို ဖျက်သိမ်းမှာ သေချာပါသလား?`)) {
         return;
       }
-      const s = latestOrphanReport.summary || {};
+      try {
+        const res = await adminFetch(`${API_BASE}/api/admin/orphans/cleanup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phones: [phone], includeOrphanAccounts: true })
+        });
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showToast(data.message || `${phone} ၏ Data များကို ဖျက်ပြီးပါပြီ`);
+          await Promise.all([loadOrphanSummary(), fetchUsersAndStats()]);
+        } else {
+          showToast(data.message || 'ဖျက်၍ မရပါ', true);
+        }
+      } catch (err) {
+        showToast('Error: ' + err.message, true);
+      }
+    }
+
+    function openOrphanCleanupModal() {
+      const s = latestOrphanReport?.summary || {};
+      const totalRows = Number(latestOrphanReport?.totalOrphanRows) || 0;
+      const orphanAccs = Number(latestOrphanReport?.orphanSubAccountsCount ?? s.orphanAccounts) || 0;
+      const orphanDevs = Number(s.orphanDevices ?? latestOrphanReport?.orphanSessionsCount) || 0;
+      if (!latestOrphanReport || (totalRows === 0 && orphanAccs === 0 && orphanDevs === 0 && (latestOrphanReport.orphanPhones || []).length === 0)) {
+        showToast('ဖျက်စရာ Main Admin မရှိသော Cloud Data မရှိပါ');
+        return;
+      }
       const msg = document.getElementById('orphanCleanupModalMessage');
       msg.innerHTML = `
-        အကောင့်မရှိတော့သော Cloud Data စုစုပေါင်း <b>${Number(latestOrphanReport.totalOrphanRows).toLocaleString()}</b> ခုကို Database မှ အပြီးတိုင် Remove လုပ်မှာ သေချာပါသလား?<br><br>
+        Main Admin မရှိသော Cloud Data စုစုပေါင်း <b>${totalRows.toLocaleString()}</b> ခု နှင့် ချိတ်ဆက်မှုမရှိသော Account/Device များကို Database မှ အပြီးတိုင် Remove လုပ်မှာ သေချာပါသလား?<br><br>
         <span class="text-xs text-slate-600">
           • Vouchers: <b>${Number(s.vouchers || 0).toLocaleString()}</b> ခု<br>
           • ကုန်ပစ္စည်းများ: <b>${Number(s.products || 0).toLocaleString()}</b> ခု<br>
-          • အခြားဆက်စပ် Data များ: <b>${Number(s.others || 0).toLocaleString()}</b> ခု
+          • အခြားဆက်စပ် Data များ: <b>${Number(s.others || 0).toLocaleString()}</b> ခု<br>
+          • Unlinked Account / Devices: <b>${orphanAccs}</b> Acc / <b>${orphanDevs}</b> Devices
         </span>
       `;
       document.getElementById('orphanCleanupModal').classList.remove('hidden');
@@ -4908,6 +5397,7 @@
     async function executeOrphanCleanup() {
       const btn = document.getElementById('confirmOrphanCleanupBtn');
       const originalText = btn.textContent;
+      const includeOrphanAccounts = document.getElementById('cleanupIncludeOrphanAccountsCheckbox')?.checked !== false;
       btn.disabled = true;
       btn.textContent = 'ရှင်းလင်းနေသည်...';
 
@@ -4915,13 +5405,13 @@
         const res = await adminFetch(`${API_BASE}/api/admin/orphans/cleanup`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({})
+          body: JSON.stringify({ includeOrphanAccounts })
         });
         if (res.status === 401) return;
         const data = await res.json();
         if (res.ok && data.success) {
           closeOrphanCleanupModal();
-          showToast(data.message || 'အကောင့်မရှိသော Cloud Data များကို Remove လုပ်ပြီးပါပြီ');
+          showToast(data.message || 'Main Admin မရှိသော Data များကို Remove လုပ်ပြီးပါပြီ');
           await Promise.all([loadOrphanSummary(), fetchUsersAndStats()]);
         } else {
           showToast(data.message || 'Remove လုပ်၍ မရပါ', true);
