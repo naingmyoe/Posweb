@@ -1014,7 +1014,7 @@
         <div class="bg-white rounded-2xl p-6 border border-slate-200/80 shadow-sm space-y-4">
           <div>
             <h2 class="text-lg font-bold text-slate-900">Telegram Bot Auto Backup</h2>
-            <p class="text-xs text-slate-500 mt-1">ရွေးချယ်ထားသော ရက်အလျောက် မနက် ၂ နာရီတိတိတွင် Full Database Backup (.json.gz) ကို Telegram Bot ထံ အလိုအလျောက် ပို့ပေးမည်</p>
+            <p class="text-xs text-slate-500 mt-1">ရွေးချယ်ထားသော ရက်အလျောက် <b>မြန်မာစံတော်ချိန် (MMT) မနက် ၂ နာရီတိတိ</b>တွင် Full Database Backup (.json.gz) ကို VPS တွင် သိမ်းဆည်းပြီး Telegram Bot ထံ အလိုအလျောက် ပို့ပေးမည်။ (VPS ပေါ်ရှိ Backup ဖိုင်များကို ၃ ရက်ပြည့်လျှင် အလိုအလျောက် ဖျက်ပေးပါမည်)</p>
           </div>
 
           <form id="telegramSettingsForm" onsubmit="handleSaveTelegramSettings(event)" class="space-y-3 text-xs">
@@ -1029,11 +1029,11 @@
             <div>
               <label class="block font-semibold text-slate-700 uppercase mb-1">Backup လုပ်မည့် အကြိမ်ရေ (Interval)</label>
               <select id="telegramIntervalDays" class="w-full px-3 py-2 border border-slate-300 rounded-lg font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none">
-                <option value="1">နေ့စဉ် (Every 1 Day - မနက် ၂ နာရီ)</option>
-                <option value="3">၃ ရက် တစ်ကြိမ် (Every 3 Days - မနက် ၂ နာရီ)</option>
-                <option value="7" selected>၇ ရက် တစ်ကြိမ် (Every 7 Days - မနက် ၂ နာရီ)</option>
-                <option value="14">၁၄ ရက် တစ်ကြိမ် (Every 14 Days - မနက် ၂ နာရီ)</option>
-                <option value="30">၃၀ ရက် တစ်ကြိမ် (Every 30 Days - မနက် ၂ နာရီ)</option>
+                <option value="1">နေ့စဉ် (Every 1 Day - မြန်မာစံတော်ချိန် မနက် ၂ နာရီ)</option>
+                <option value="3">၃ ရက် တစ်ကြိမ် (Every 3 Days - မြန်မာစံတော်ချိန် မနက် ၂ နာရီ)</option>
+                <option value="7" selected>၇ ရက် တစ်ကြိမ် (Every 7 Days - မြန်မာစံတော်ချိန် မနက် ၂ နာရီ)</option>
+                <option value="14">၁၄ ရက် တစ်ကြိမ် (Every 14 Days - မြန်မာစံတော်ချိန် မနက် ၂ နာရီ)</option>
+                <option value="30">၃၀ ရက် တစ်ကြိမ် (Every 30 Days - မြန်မာစံတော်ချိန် မနက် ၂ နာရီ)</option>
               </select>
             </div>
             <div id="telegramLastRunInfo" class="text-[11px] text-slate-500 italic"></div>
@@ -1043,6 +1043,38 @@
               </button>
               <button type="button" onclick="handleTestTelegramBackup()" class="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold shadow-md transition">
                 ယခု Test ပို့မည်
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Card 4: Dynamic Customer Support Contacts (Synced to Android App & Web) -->
+        <div class="bg-white rounded-2xl p-6 border border-slate-200/80 shadow-sm space-y-4">
+          <div>
+            <h2 class="text-lg font-bold text-slate-900">ဆက်သွယ်ရန် လိပ်စာများ (Customer Support Contacts)</h2>
+            <p class="text-xs text-slate-500 mt-1">ဤနေရာမှ Viber, Telegram, Messenger နှင့် ဖုန်းနံပါတ်တို့ကို ပြောင်းလဲသိမ်းဆည်းလိုက်ပါက Android App ရှိ ဆက်သွယ်ရန် ခလုတ်များအားလုံး အလိုအလျောက် ပြောင်းလဲသွားပါမည်။</p>
+          </div>
+
+          <form id="supportContactsForm" onsubmit="handleSaveSupportContacts(event)" class="space-y-3 text-xs">
+            <div>
+              <label class="block font-semibold text-slate-700 uppercase mb-1">ဖုန်းနံပါတ် (Phone Number)</label>
+              <input type="text" id="supportPhoneInput" placeholder="ဥပမာ။ 09660983760" class="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none">
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 uppercase mb-1">Viber (ဖုန်းနံပါတ် သို့မဟုတ် Link)</label>
+              <input type="text" id="supportViberInput" placeholder="ဥပမာ။ +959660983760 သို့မဟုတ် 09660983760" class="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none">
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 uppercase mb-1">Telegram (Link သို့မဟုတ် @username)</label>
+              <input type="text" id="supportTelegramInput" placeholder="ဥပမာ။ https://t.me/unpatchpos" class="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none">
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 uppercase mb-1">Messenger (Link သို့မဟုတ် Page Username)</label>
+              <input type="text" id="supportMessengerInput" placeholder="ဥပမာ။ https://m.me/mobilefirmwarepaid" class="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none">
+            </div>
+            <div class="pt-2">
+              <button type="submit" class="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold shadow-md transition">
+                ဆက်သွယ်ရန် အချက်အလက်များ သိမ်းဆည်းမည်
               </button>
             </div>
           </form>
@@ -4975,11 +5007,65 @@
           if (intervalEl) intervalEl.value = String(data.telegramBackupIntervalDays || 7);
           if (lastRunEl) {
             const last = Number(data.telegramBackupLastRun) || 0;
-            lastRunEl.textContent = last ? `နောက်ဆုံး Backup ပို့ခဲ့သည့်အချိန်: ${new Date(last).toLocaleString()}` : 'သေးငယ်သော သတိပေးချက်: အလိုအလျောက် Backup မစတင်ရသေးပါ။';
+            let infoText = '';
+            if (last) {
+              let mmtStr = '';
+              try {
+                mmtStr = new Date(last).toLocaleString('en-GB', { timeZone: 'Asia/Yangon', hour12: true });
+              } catch (_) {
+                mmtStr = new Date(last).toLocaleString();
+              }
+              infoText = `နောက်ဆုံး Backup ပို့ခဲ့သည့်အချိန် (MMT): ${mmtStr}`;
+            } else {
+              infoText = 'သတိပေးချက်: အလိုအလျောက် Backup မစတင်ရသေးပါ။';
+            }
+            if (data.telegramBackupPendingRetry) {
+              infoText += ' • ⚠️ လိုင်းပြတ်တောက်မှုကြောင့် Telegram သို့ Auto-Retry ပြန်ပို့ရန် စောင့်ဆိုင်းနေပါသည် (၂ မိနစ်တစ်ကြိမ် အလိုအလျောက် ပြန်ပို့နေပါသည်)';
+            }
+            lastRunEl.textContent = infoText;
           }
+          const supPhoneEl = document.getElementById('supportPhoneInput');
+          const supViberEl = document.getElementById('supportViberInput');
+          const supTelegramEl = document.getElementById('supportTelegramInput');
+          const supMessengerEl = document.getElementById('supportMessengerInput');
+          if (supPhoneEl) supPhoneEl.value = data.supportPhone || '09660983760';
+          if (supViberEl) supViberEl.value = data.supportViber || '+959660983760';
+          if (supTelegramEl) supTelegramEl.value = data.supportTelegram || 'https://t.me/unpatchpos';
+          if (supMessengerEl) supMessengerEl.value = data.supportMessenger || 'https://m.me/mobilefirmwarepaid';
         }
       } catch (err) {
         console.warn('loadAdminSettings error:', err);
+      }
+    }
+
+    async function handleSaveSupportContacts(event) {
+      event.preventDefault();
+      const supportPhone = document.getElementById('supportPhoneInput')?.value.trim() || '';
+      const supportViber = document.getElementById('supportViberInput')?.value.trim() || '';
+      const supportTelegram = document.getElementById('supportTelegramInput')?.value.trim() || '';
+      const supportMessenger = document.getElementById('supportMessengerInput')?.value.trim() || '';
+
+      try {
+        const res = await adminFetch(`${API_BASE}/api/admin/settings`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            supportPhone,
+            supportViber,
+            supportTelegram,
+            supportMessenger
+          })
+        });
+        if (res.status === 401) return;
+        const data = await res.json();
+        if (res.ok && data.success) {
+          showToast('ဆက်သွယ်ရန် အချက်အလက်များကို သိမ်းဆည်းပြီးပါပြီ (App တွင် အလိုအလျောက် ပြောင်းလဲပါမည်)');
+          loadAdminSettings();
+        } else {
+          showToast(data.message || 'ဆက်သွယ်ရန် အချက်အလက်များ သိမ်းဆည်း၍ မရပါ', true);
+        }
+      } catch (err) {
+        showToast('Error: ' + err.message, true);
       }
     }
 
