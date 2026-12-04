@@ -3266,8 +3266,9 @@
                   const low = qty <= (Number(p.alertQuantity) || 0);
                   const tiers = normalizeProductUnitPrices(p);
                   const baseUnit = p.unit || p.unitName || '';
-                  const imgClick = `openProductImageModalFromDetail('${escapeJs(currentDetailAdminPhone || '')}', '${escapeJs(p.name)}', ${Number(p.id) || 0})`;
-                  const unitEditClick = `openProductUnitModalFromDetail('${escapeJs(currentDetailAdminPhone || '')}', '${escapeJs(p.name)}', ${Number(p.id) || 0})`;
+                  const pKeyJs = escapeJs(p.productKey || p.product_key || '');
+                  const imgClick = `openProductImageModalFromDetail('${escapeJs(currentDetailAdminPhone || '')}', '${escapeJs(p.name)}', ${Number(p.id) || 0}, '${pKeyJs}')`;
+                  const unitEditClick = `openProductUnitModalFromDetail('${escapeJs(currentDetailAdminPhone || '')}', '${escapeJs(p.name)}', ${Number(p.id) || 0}, '${pKeyJs}')`;
                   const expandId = `detailMuRow_${idx}`;
                   return `
                     <tr class="hover:bg-slate-50">
@@ -4648,9 +4649,13 @@
     // ====================================================
     // ADMIN MULTI-UNIT PRICING MODAL (ADD / EDIT / DELETE)
     // ====================================================
-    function openProductUnitModalFromDetail(userPhone, prodName, prodId) {
+    function openProductUnitModalFromDetail(userPhone, prodName, prodId, prodKey = '') {
       const products = currentAdminDetail?.data?.products || [];
-      const found = products.find(p => (prodId > 0 && Number(p.id) === prodId) || p.name === prodName);
+      const found = products.find(p =>
+        (prodKey && (p.productKey === prodKey || p.product_key === prodKey)) ||
+        (prodId > 0 && Number(p.id) === prodId) ||
+        p.name === prodName
+      );
       if (!found) return;
       openProductUnitModal(found, userPhone);
     }
@@ -4668,6 +4673,7 @@
 
       editingUnitProductCtx = {
         userPhone: userPhone || product.ownerPhone || '',
+        productKey: String(product.productKey || product.product_key || '').trim(),
         productId: Number(product.id || product.product_id) || 0,
         productName: product.name || '',
         basePurchasePrice: baseP,
@@ -4806,6 +4812,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             userPhone: editingUnitProductCtx.userPhone,
+            productKey: editingUnitProductCtx.productKey || '',
             productId: editingUnitProductCtx.productId,
             productName: editingUnitProductCtx.productName,
             baseUnit,
@@ -4837,9 +4844,13 @@
     // ====================================================
     // ADMIN PRODUCT IMAGE PREVIEW & COMPRESSED UPLOAD MODAL
     // ====================================================
-    function openProductImageModalFromDetail(userPhone, prodName, prodId) {
+    function openProductImageModalFromDetail(userPhone, prodName, prodId, prodKey = '') {
       const products = currentAdminDetail?.data?.products || [];
-      const found = products.find(p => (prodId > 0 && Number(p.id) === prodId) || p.name === prodName);
+      const found = products.find(p =>
+        (prodKey && (p.productKey === prodKey || p.product_key === prodKey)) ||
+        (prodId > 0 && Number(p.id) === prodId) ||
+        p.name === prodName
+      );
       if (!found) return;
       openProductImageModal(found, userPhone);
     }
@@ -4853,6 +4864,7 @@
     function openProductImageModal(product, userPhone) {
       editingImageProductCtx = {
         userPhone: userPhone || product.ownerPhone || '',
+        productKey: String(product.productKey || product.product_key || '').trim(),
         productId: Number(product.id || product.product_id) || 0,
         productName: product.name || '',
         existingUrl: resolveCloudImageUrl(product.imageUri || product.image_uri)
@@ -4981,6 +4993,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             userPhone: editingImageProductCtx.userPhone,
+            productKey: editingImageProductCtx.productKey || '',
             productId: editingImageProductCtx.productId,
             productName: editingImageProductCtx.productName,
             mimeType: 'image/jpeg',
@@ -5017,6 +5030,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             userPhone: editingImageProductCtx.userPhone,
+            productKey: editingImageProductCtx.productKey || '',
             productId: editingImageProductCtx.productId,
             productName: editingImageProductCtx.productName,
             remove: true
