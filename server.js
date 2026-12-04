@@ -1,4 +1,4 @@
-/**unpos
+/**
  * UN POS Backend Server for VPS (Linux / Ubuntu / Debian / Windows)
  * Direct PostgreSQL Database Storage (NO .json files, NO in-memory database cache!)
  *
@@ -254,11 +254,15 @@ const poolConfig = process.env.DATABASE_URL
       port: Number(process.env.PGPORT || 5432),
       database: process.env.PGDATABASE || 'un_pos_db',
       user: process.env.PGUSER || 'postgres',
-      password: process.env.PGPASSWORD || 'postgres',
+      password: process.env.PGPASSWORD !== undefined ? process.env.PGPASSWORD : '',
       max: 20,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000
     };
+
+if (!process.env.DATABASE_URL && process.env.PGPASSWORD === undefined) {
+  console.warn('[PG CONFIG] PGPASSWORD is not set; relying on local pg_hba/peer auth or set DATABASE_URL/PGPASSWORD in .env.');
+}
 
 if (process.env.PGSSL === 'true') {
   const sslConfig = {
@@ -275,11 +279,12 @@ if (process.env.PGSSL === 'true') {
 const pool = new Pool(poolConfig);
 
 pool.on('error', (err) => {
-  console.error('[PG Pool Error]', err.message);
+  console.error('[PG Pool Error]', err && err.stack ? err.stack : err);
 });
 
 async function withTransaction(fn) {
   const client = await pool.connect();
+  let destroyClient = false;
   try {
     await client.query('BEGIN');
     const result = await fn(client);
@@ -288,10 +293,12 @@ async function withTransaction(fn) {
   } catch (err) {
     try {
       await client.query('ROLLBACK');
-    } catch (_) {}
+    } catch (_) {
+      destroyClient = true;
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }
 
@@ -465,6 +472,7 @@ async function initDatabase() {
     `);
     await client.query(`ALTER TABLE cloud_voucher_items ADD COLUMN IF NOT EXISTS unit_name TEXT NOT NULL DEFAULT '';`);
     await client.query(`ALTER TABLE cloud_voucher_items ADD COLUMN IF NOT EXISTS conversion_factor INTEGER NOT NULL DEFAULT 1;`);
+    await client.query(`ALTER TABLE cloud_voucher_items ADD COLUMN IF NOT EXISTS product_key TEXT NOT NULL DEFAULT '';`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_voucher_items_lookup ON cloud_voucher_items (user_phone, voucher_id);`);
 
     await client.query(`
@@ -558,6 +566,7 @@ async function initDatabase() {
         adjusted_by TEXT NOT NULL DEFAULT ''
       );
     `);
+    await client.query(`ALTER TABLE cloud_stock_adjustments ADD COLUMN IF NOT EXISTS product_key TEXT NOT NULL DEFAULT '';`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_stock_adj_user ON cloud_stock_adjustments (user_phone);`);
 
     await client.query(`
@@ -650,10 +659,115 @@ async function initDatabase() {
   console.log(`[PG] Connected to PostgreSQL directly. Image storage folder: ${PRODUCT_IMAGE_DIR}`);
 }
 
+function normalizeProductNameKey(name) {
+  return String(name || '').trim().toLowerCase();
+}
+
+async function findCloudProductByIdentity(dbClient, userPhone, { productKey = '', productName = '', productId = null } = {}) {
+  const cleanKey = String(productKey || '').trim();
+  const cleanName = String(productName || '').trim();
+  const cleanPid = productId !== undefined && productId !== null && Number(productId) > 0 ? Number(productId) : null;
+
+  if (cleanKey) {
+    const { rows } = await dbClient.query(
+      `SELECT * FROM cloud_products WHERE user_phone = $1 AND product_key = $2 LIMIT 1`,
+      [userPhone, cleanKey]
+    );
+    if (rows[0]) return rows[0];
+  }
+  if (cleanName) {
+    const { rows } = await dbClient.query(
+      `SELECT * FROM cloud_products
+       WHERE user_phone = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2))
+       ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC
+       LIMIT 1`,
+      [userPhone, cleanName]
+    );
+    if (rows[0]) return rows[0];
+  }
+  if (cleanPid) {
+    const { rows } = await dbClient.query(
+      `SELECT * FROM cloud_products
+       WHERE user_phone = $1 AND product_id = $2
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [userPhone, cleanPid]
+    );
+    if (rows[0]) return rows[0];
+  }
+  return null;
+}
+
+function isDuplicateProductSnapshot(row, keeper) {
+  const rowKey = String(row.product_key || '').trim();
+  const keeperKey = String(keeper.product_key || '').trim();
+  // Legacy non-UUID rows with identical normalized names are artifacts of pre-UUID Room ID shifts
+  if (!rowKey.startsWith('prd_') || !keeperKey.startsWith('prd_')) {
+    return true;
+  }
+  // Two prd_ UUID items are only merged if they are exact duplicate snapshots
+  return String(row.barcode || '').trim() === String(keeper.barcode || '').trim() &&
+    Number(row.selling_price || 0) === Number(keeper.selling_price || 0) &&
+    Number(row.purchase_price || 0) === Number(keeper.purchase_price || 0) &&
+    String(row.group_name || '').trim().toLowerCase() === String(keeper.group_name || '').trim().toLowerCase() &&
+    String(row.unit || '').trim().toLowerCase() === String(keeper.unit || '').trim().toLowerCase();
+}
+
+async function deduplicateUserCloudProducts(dbClient, userPhone) {
+  if (!userPhone) return;
+  const { rows } = await dbClient.query(
+    `SELECT product_key, product_id, name, group_name, purchase_price, selling_price, unit, barcode, image_uri, updated_at
+     FROM cloud_products
+     WHERE user_phone = $1
+     ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC, (product_id IS NOT NULL) DESC, product_key ASC`,
+    [userPhone]
+  );
+  if (rows.length <= 1) return;
+
+  const keepersByName = new Map();
+  const duplicatePairs = [];
+  const blankKeys = [];
+  for (const row of rows) {
+    const norm = normalizeProductNameKey(row.name);
+    if (!norm) {
+      blankKeys.push(row.product_key);
+      continue;
+    }
+    const keepers = keepersByName.get(norm) || [];
+    const matchingKeeper = keepers.find(k => isDuplicateProductSnapshot(row, k));
+    if (matchingKeeper) {
+      duplicatePairs.push({ dupKey: row.product_key, keeperKey: matchingKeeper.product_key });
+    } else {
+      keepers.push(row);
+      keepersByName.set(norm, keepers);
+    }
+  }
+  for (const pair of duplicatePairs) {
+    await dbClient.query(
+      `UPDATE cloud_voucher_items SET product_key = $1 WHERE user_phone = $2 AND product_key = $3`,
+      [pair.keeperKey, userPhone, pair.dupKey]
+    );
+    await dbClient.query(
+      `UPDATE cloud_stock_adjustments SET product_key = $1 WHERE user_phone = $2 AND product_key = $3`,
+      [pair.keeperKey, userPhone, pair.dupKey]
+    );
+  }
+  const allToDelete = [...blankKeys, ...duplicatePairs.map(p => p.dupKey)];
+  if (allToDelete.length > 0) {
+    await dbClient.query(
+      `DELETE FROM cloud_products WHERE user_phone = $1 AND product_key = ANY($2::text[])`,
+      [userPhone, allToDelete]
+    );
+    console.log(`[SYNC PG] Deduplicated ${allToDelete.length} duplicate cloud_products row(s) for ${userPhone}`);
+  }
+}
+
 // Direct PostgreSQL Stock Reconciliation Engine
 // Recomputes exact stock = Baseline Initial Stock + Total Purchases - Total Sales
 async function recalculateUserProductStock(dbClient, userPhone) {
   if (!userPhone) return;
+
+  await deduplicateUserCloudProducts(dbClient, userPhone);
 
   const { rows: products } = await dbClient.query(
     `SELECT product_key, product_id, name, quantity, initial_quantity
@@ -664,26 +778,44 @@ async function recalculateUserProductStock(dbClient, userPhone) {
 
   if (products.length === 0) return;
 
-  const { rows: items } = await dbClient.query(
-    `SELECT vi.product_id, vi.product_name, vi.quantity,
-            COALESCE(vi.conversion_factor, 1) AS conversion_factor,
-            COALESCE(v.is_completed, TRUE) AS is_completed,
-            COALESCE(v.is_purchase, FALSE) AS is_purchase
-     FROM cloud_voucher_items vi
-     LEFT JOIN cloud_vouchers v
-       ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
-     WHERE vi.user_phone = $1`,
-    [userPhone]
-  );
+  const [itemsRes, deletedRes] = await Promise.all([
+    dbClient.query(
+      `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
+              COALESCE(vi.conversion_factor, 1) AS conversion_factor,
+              COALESCE(v.is_completed, TRUE) AS is_completed,
+              COALESCE(v.is_purchase, FALSE) AS is_purchase
+       FROM cloud_voucher_items vi
+       LEFT JOIN cloud_vouchers v
+         ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
+       WHERE vi.user_phone = $1`,
+      [userPhone]
+    ),
+    dbClient.query(
+      `SELECT entity_key FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'product'`,
+      [userPhone]
+    )
+  ]);
 
+  const items = itemsRes.rows;
+  const deletedKeys = new Set(deletedRes.rows.map(r => normalizeProductNameKey(r.entity_key)).filter(Boolean));
+
+  const productByKey = {};
   const productById = {};
-  const productByName = {};
+  const productsByName = {};
   for (const p of products) {
-    if (p.product_id !== null && p.product_id !== undefined) {
-      productById[String(p.product_id)] = p;
+    if (p.product_key) {
+      productByKey[p.product_key] = p;
     }
-    if (p.name) {
-      productByName[String(p.name).trim().toLowerCase()] = p;
+    const norm = normalizeProductNameKey(p.name);
+    if (norm) {
+      if (!productsByName[norm]) productsByName[norm] = [];
+      productsByName[norm].push(p);
+    }
+    if (p.product_id !== null && p.product_id !== undefined) {
+      const pidStr = String(p.product_id);
+      if (!productById[pidStr]) {
+        productById[pidStr] = p;
+      }
     }
   }
 
@@ -694,12 +826,25 @@ async function recalculateUserProductStock(dbClient, userPhone) {
     if (!it.is_completed) continue;
     const factor = Math.max(1, Number(it.conversion_factor) || 1);
     const qty = (Number(it.quantity) || 1) * factor;
+    const itPkey = String(it.product_key || '').trim();
     const itPid = it.product_id !== null && it.product_id !== undefined && Number(it.product_id) > 0
       ? String(it.product_id)
       : null;
-    const itPname = it.product_name ? String(it.product_name).trim().toLowerCase() : null;
+    const itPname = it.product_name ? normalizeProductNameKey(it.product_name) : null;
 
-    const canonical = (itPid && productById[itPid]) || (itPname && productByName[itPname]);
+    // 1. Exact permanent product_key match (immune to renames, ID shifts, or same-name variants)
+    let canonical = (itPkey && productByKey[itPkey]) || null;
+    // 2. Fallback to normalized product_name (disambiguated by product_id if multiple share the same name)
+    if (!canonical && itPname && productsByName[itPname]) {
+      const candidates = productsByName[itPname];
+      canonical = candidates.length === 1
+        ? candidates[0]
+        : ((itPid && candidates.find(c => String(c.product_id) === itPid)) || candidates[0]);
+    }
+    // 3. Last resort fallback when name is missing and item was not deleted
+    if (!canonical && !itPname && itPid && productById[itPid] && !deletedKeys.has(itPid)) {
+      canonical = productById[itPid];
+    }
     if (canonical) {
       const canonicalKey = canonical.product_key;
       if (it.is_purchase) {
@@ -727,12 +872,13 @@ async function recalculateUserProductStock(dbClient, userPhone) {
   }
 }
 
-async function getProductTransactionDeltas(dbClient, userPhone, productId, productName) {
+async function getProductTransactionDeltas(dbClient, userPhone, productId, productName, productKey = '') {
+  const pKey = String(productKey || '').trim();
   const pId = productId !== undefined && productId !== null && Number(productId) > 0 ? String(productId) : null;
-  const pName = productName ? String(productName).trim().toLowerCase() : null;
+  const pName = productName ? normalizeProductNameKey(productName) : null;
 
   const { rows: items } = await dbClient.query(
-    `SELECT vi.product_id, vi.product_name, vi.quantity,
+    `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
             COALESCE(vi.conversion_factor, 1) AS conversion_factor,
             COALESCE(v.is_completed, TRUE) AS is_completed,
             COALESCE(v.is_purchase, FALSE) AS is_purchase
@@ -747,11 +893,21 @@ async function getProductTransactionDeltas(dbClient, userPhone, productId, produ
   let purchasedSoFar = 0;
   for (const it of items) {
     if (!it.is_completed) continue;
+    const itPkey = String(it.product_key || '').trim();
     const itPid = it.product_id !== null && it.product_id !== undefined && Number(it.product_id) > 0
       ? String(it.product_id)
       : null;
-    const itPname = it.product_name ? String(it.product_name).trim().toLowerCase() : null;
-    if ((pId && itPid === pId) || (pName && itPname === pName)) {
+    const itPname = it.product_name ? normalizeProductNameKey(it.product_name) : null;
+
+    let matched = false;
+    if (pKey && itPkey) {
+      matched = (itPkey === pKey);
+    } else if (pName) {
+      matched = (itPname === pName || (!itPname && Boolean(pId && itPid === pId)));
+    } else if (pId) {
+      matched = (itPid === pId);
+    }
+    if (matched) {
       const factor = Math.max(1, Number(it.conversion_factor) || 1);
       const q = (Number(it.quantity) || 1) * factor;
       if (it.is_purchase) purchasedSoFar += q;
@@ -1474,7 +1630,7 @@ function normalizeStoredImageUrl(rawUri, userPhone = '') {
   return trimmed;
 }
 
-async function deleteUnusedProductImageFile(dbClient, rawUriOrId, userPhone = '', excludeProductId = null, excludeProductName = '') {
+async function deleteUnusedProductImageFile(dbClient, rawUriOrId, userPhone = '', excludeProductId = null, excludeProductName = '', excludeProductKey = '') {
   const normalized = normalizeStoredImageUrl(rawUriOrId, userPhone);
   const match = normalized.match(/^\/api\/product-image\/(?:([a-zA-Z0-9._-]+)\/)?([a-zA-Z0-9._-]+)$/);
   const folder = match && match[1] ? match[1] : (userPhone ? sanitizeAccountFolder(userPhone) : '');
@@ -1485,13 +1641,18 @@ async function deleteUnusedProductImageFile(dbClient, rawUriOrId, userPhone = ''
       ? Number(excludeProductId)
       : null;
     const cleanExName = String(excludeProductName || '').trim();
+    const cleanExKey = String(excludeProductKey || '').trim();
     const { rows } = userPhone
       ? await dbClient.query(
           `SELECT COUNT(*)::int AS cnt FROM cloud_products
            WHERE user_phone = $1
              AND (image_uri = $2 OR image_uri LIKE $3)
-             AND NOT (($4::bigint IS NOT NULL AND product_id = $4) OR ($5 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($5))))`,
-          [userPhone, normalized, `%/${fileId}`, cleanExId, cleanExName]
+             AND NOT (
+               ($6 <> '' AND product_key = $6)
+               OR ($4::bigint IS NOT NULL AND product_id = $4)
+               OR ($5 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($5)))
+             )`,
+          [userPhone, normalized, `%/${fileId}`, cleanExId, cleanExName, cleanExKey]
         )
       : await dbClient.query(
           `SELECT COUNT(*)::int AS cnt FROM cloud_products WHERE image_uri = $1 OR image_uri LIKE $2`,
@@ -1535,10 +1696,14 @@ function parseCompressedImagePayload(userPhone, rawBase64, mimeType = 'image/jpe
     : 'image/jpeg';
   const buffer = Buffer.from(cleanB64, 'base64');
   if (!buffer || buffer.length === 0) {
-    throw new Error('ပုံဒေတာ မမှန်ကန်ပါ (Empty image)');
+    const valErr = new Error('ပုံဒေတာ မမှန်ကန်ပါ (Empty image)');
+    valErr.isValidationError = true;
+    throw valErr;
   }
   if (buffer.length > 350 * 1024) {
-    throw new Error('ပုံဖိုင် Size သည် 200KB ထက် ကျော်လွန်နေပါသည်');
+    const valErr = new Error('ပုံဖိုင် Size သည် 350KB ထက် ကျော်လွန်နေပါသည်');
+    valErr.isValidationError = true;
+    throw valErr;
   }
   const hash = crypto.createHash('sha256').update(String(userPhone || '')).update(':').update(buffer).digest('hex').slice(0, 24);
   const ext = cleanMime === 'image/png' ? 'png' : (cleanMime === 'image/webp' ? 'webp' : 'jpg');
@@ -1551,6 +1716,8 @@ function mapProductRow(r) {
   return {
     id: r.product_id !== null && r.product_id !== undefined ? Number(r.product_id) : 0,
     product_id: r.product_id !== null && r.product_id !== undefined ? Number(r.product_id) : 0,
+    productKey: r.product_key || '',
+    product_key: r.product_key || '',
     name: r.name,
     groupName: r.group_name || '',
     group_name: r.group_name || '',
@@ -1609,9 +1776,18 @@ function mapVoucherRow(r) {
   };
 }
 
+async function acquireVoucherSyncLock(dbClient, userPhone) {
+  if (!dbClient || !userPhone) return;
+  await dbClient.query(
+    `SELECT pg_advisory_xact_lock(hashtext('unpos_voucher_sync'), hashtext($1::text))`,
+    [String(userPhone)]
+  );
+}
+
 async function upsertVoucherAndItems(client, userPhone, v, items) {
   const rNo = v.receiptNo || v.receipt_no;
   if (!rNo) return false;
+  await acquireVoucherSyncLock(client, userPhone);
 
   const ts = Number(v.timestamp) || Date.now();
   const cashier = v.cashierName || v.cashier_name || 'Cashier';
@@ -1667,10 +1843,11 @@ async function upsertVoucherAndItems(client, userPhone, v, items) {
       const uName = String(it.unitName !== undefined ? it.unitName : (it.unit_name || '')).trim();
       const rawFactor = it.conversionFactor !== undefined ? it.conversionFactor : it.conversion_factor;
       const factor = Math.max(1, parseInt(rawFactor, 10) || 1);
+      const pKey = String(it.productKey !== undefined ? it.productKey : (it.product_key || '')).trim();
       await client.query(
         `INSERT INTO cloud_voucher_items (
-          user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor, product_key
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [
           userPhone,
           rNo,
@@ -1680,7 +1857,8 @@ async function upsertVoucherAndItems(client, userPhone, v, items) {
           Number(it.purchasePrice !== undefined ? it.purchasePrice : it.purchase_price) || 0,
           Number(it.sellingPrice !== undefined ? it.sellingPrice : it.selling_price) || 0,
           uName,
-          factor
+          factor,
+          pKey
         ]
       );
     }
@@ -1744,6 +1922,14 @@ function parseJsonBody(req, maxBytes = 64 * 1024 * 1024) {
   if (req && req._preparsedBody !== undefined) {
     return Promise.resolve(req._preparsedBody);
   }
+  const declaredLen = Number(req?.headers?.['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    const sizeErr = new Error('Payload too large');
+    sizeErr.statusCode = 413;
+    sizeErr.clientMessage = 'Payload too large';
+    try { req.destroy(); } catch (_) {}
+    return Promise.reject(sizeErr);
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
@@ -1753,7 +1939,11 @@ function parseJsonBody(req, maxBytes = 64 * 1024 * 1024) {
       totalBytes += chunk.length;
       if (totalBytes > maxBytes) {
         aborted = true;
-        reject(new Error('Payload too large'));
+        const sizeErr = new Error('Payload too large');
+        sizeErr.statusCode = 413;
+        sizeErr.clientMessage = 'Payload too large';
+        try { req.destroy(); } catch (_) {}
+        reject(sizeErr);
         return;
       }
       chunks.push(chunk);
@@ -1765,11 +1955,20 @@ function parseJsonBody(req, maxBytes = 64 * 1024 * 1024) {
         const body = Buffer.concat(chunks).toString('utf8');
         resolve(body ? JSON.parse(body) : {});
       } catch (e) {
+        e.statusCode = 400;
+        e.clientMessage = 'Invalid JSON body';
         reject(e);
       }
     });
     req.on('error', err => {
-      if (!aborted) reject(err);
+      if (!aborted) {
+        aborted = true;
+        if (err && !err.statusCode) {
+          err.statusCode = 400;
+          err.clientMessage = 'Invalid request body';
+        }
+        reject(err);
+      }
     });
   });
 }
@@ -1815,17 +2014,17 @@ async function requireAdminAuth(req, res) {
   return { session: rows[0], rawToken, tokenHash };
 }
 
-async function createUserSession(phoneNo, deviceId = '', phoneModel = '') {
+async function createUserSession(phoneNo, deviceId = '', phoneModel = '', dbClient = pool) {
   const rawToken = generateSessionToken();
   const tokenHash = hashToken(rawToken);
   const now = Date.now();
   const expiresAt = now + USER_SESSION_TTL_MS;
-  await pool.query(
+  await dbClient.query(
     `INSERT INTO user_sessions (token_hash, phone_no, device_id, phone_model, created_at, expires_at, last_used_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
     [tokenHash, phoneNo, deviceId || '', phoneModel || '', now, expiresAt, now]
   );
-  await pool.query(`DELETE FROM user_sessions WHERE expires_at < $1`, [now]).catch(() => {});
+  await dbClient.query(`DELETE FROM user_sessions WHERE expires_at < $1`, [now]).catch(() => {});
   return { rawToken, expiresAt };
 }
 
@@ -1918,49 +2117,57 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  let parsedUrl = url.parse(req.url, true);
-  let pathname = parsedUrl.pathname;
-  let method = req.method;
-  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase().trim();
+  try {
+    let parsedUrl = url.parse(req.url, true);
+    let pathname = parsedUrl.pathname || '/';
+    let method = req.method;
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase().trim();
 
-  // APK Metadata endpoint for Landing Page
-  if (method === 'GET' && pathname === '/api/apk-info') {
-    const apkPath = resolveApkFile();
-    if (apkPath) {
-      const stat = fs.statSync(apkPath);
+    // APK Metadata endpoint for Landing Page
+    if (method === 'GET' && pathname === '/api/apk-info') {
+      const apkVersion = String(process.env.APK_VERSION || '').trim() || '2.0.5';
+      const apkPath = resolveApkFile();
+      if (apkPath) {
+        const stat = fs.statSync(apkPath);
+        return sendJson(res, 200, {
+          success: true,
+          available: true,
+          version: apkVersion,
+          fileName: path.basename(apkPath),
+          sizeBytes: stat.size,
+          updatedAt: stat.mtimeMs,
+          downloadUrl: `/downloads/${encodeURIComponent(path.basename(apkPath))}`
+        });
+      }
       return sendJson(res, 200, {
         success: true,
-        available: true,
-        version: '2.0.5',
-        fileName: path.basename(apkPath),
-        sizeBytes: stat.size,
-        updatedAt: stat.mtimeMs,
-        downloadUrl: `/downloads/${encodeURIComponent(path.basename(apkPath))}`
+        available: false,
+        version: apkVersion,
+        fileName: 'UN-Mobile-POS.apk',
+        sizeBytes: 0,
+        updatedAt: null,
+        downloadUrl: '/downloads/UN-Mobile-POS.apk'
       });
     }
-    return sendJson(res, 200, {
-      success: true,
-      available: false,
-      version: '2.0.5',
-      fileName: 'UN-Mobile-POS.apk',
-      sizeBytes: 0,
-      updatedAt: null,
-      downloadUrl: '/downloads/UN-Mobile-POS.apk'
-    });
-  }
 
-  // Serve APK Download (/downloads/*.apk, /download/apk, /un-pos.apk, /UN-Mobile-POS.apk)
-  if (method === 'GET' && (pathname.startsWith('/downloads/') || pathname === '/download/apk' || pathname.toLowerCase() === '/un-pos.apk' || pathname.toLowerCase() === '/un-mobile-pos.apk')) {
-    let apkPath = null;
-    if (pathname.startsWith('/downloads/')) {
-      const requestedName = path.basename(decodeURIComponent(pathname.slice('/downloads/'.length))).replace(/[^a-zA-Z0-9._-]/g, '');
-      if (requestedName && requestedName.toLowerCase().endsWith('.apk')) {
-        const candidate = path.join(APK_DOWNLOAD_DIR, requestedName);
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          apkPath = candidate;
+    // Serve APK Download (/downloads/*.apk, /download/apk, /un-pos.apk, /UN-Mobile-POS.apk)
+    if (method === 'GET' && (pathname.startsWith('/downloads/') || pathname === '/download/apk' || pathname.toLowerCase() === '/un-pos.apk' || pathname.toLowerCase() === '/un-mobile-pos.apk')) {
+      let apkPath = null;
+      if (pathname.startsWith('/downloads/')) {
+        let decodedTail = '';
+        try {
+          decodedTail = decodeURIComponent(pathname.slice('/downloads/'.length));
+        } catch (_) {
+          decodedTail = '';
+        }
+        const requestedName = path.basename(decodedTail).replace(/[^a-zA-Z0-9._-]/g, '');
+        if (requestedName && requestedName.toLowerCase().endsWith('.apk')) {
+          const candidate = path.join(APK_DOWNLOAD_DIR, requestedName);
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            apkPath = candidate;
+          }
         }
       }
-    }
     if (!apkPath) {
       apkPath = resolveApkFile();
     }
@@ -2110,7 +2317,6 @@ const server = http.createServer(async (req, res) => {
     return false;
   }
 
-  try {
     // Attempt to serve static files from /var/www/unposweb/dist first (unless it's an API/upload/download route)
     if (!pathname.startsWith('/api/') && !pathname.startsWith('/uploads/') && !pathname.startsWith('/downloads/') && serveStaticFiles(req, res, parsedUrl)) {
       return;
@@ -2284,16 +2490,24 @@ const server = http.createServer(async (req, res) => {
           recordFailedAttempt(statusRateKey, 5 * 60 * 1000);
         }
 
-        const { rows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [cleanPhoneNo]);
-        const u = rows[0];
-        if (u) {
-          const evalResult = await evaluateUserAccess(
-            pool,
-            u,
-            isAuthenticatedForUser ? deviceId : '',
-            isAuthenticatedForUser ? phoneModel : '',
-            false
-          );
+        const statusOutcome = await (isAuthenticatedForUser && normalizedClientDev
+          ? withTransaction(async (client) => {
+              const { rows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 FOR UPDATE`, [cleanPhoneNo]);
+              const lockedUser = rows[0];
+              if (!lockedUser) return null;
+              const evalResult = await evaluateUserAccess(client, lockedUser, deviceId, phoneModel, false);
+              return { u: lockedUser, evalResult };
+            })
+          : (async () => {
+              const { rows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [cleanPhoneNo]);
+              const u = rows[0];
+              if (!u) return null;
+              const evalResult = await evaluateUserAccess(pool, u, '', '', false);
+              return { u, evalResult };
+            })());
+
+        if (statusOutcome) {
+          const { u, evalResult } = statusOutcome;
           if (evalResult.status === 'not_found') {
             return sendJson(res, 404, {
               success: false,
@@ -2500,41 +2714,57 @@ const server = http.createServer(async (req, res) => {
       const maxDevices = 5;
       const hashedPassword = hashPassword(password);
 
-      const { rows } = await pool.query(
-        `INSERT INTO users (
-          phone_no, username, business_name, business_type, address, role,
-          password_hash, device_id, devices, device_details,
-          last_login_at, last_login_device, last_login_model,
-          status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-        RETURNING phone_no, username, business_name, business_type, address, role,
-                  device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
-                  status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices`,
-        [
-          phoneNo,
-          username,
-          businessName || '',
-          businessType || '',
-          address || '',
-          finalRole,
-          hashedPassword,
-          deviceId || '',
-          JSON.stringify(initialDevices),
-          JSON.stringify(initialDeviceDetails),
-          now,
-          deviceId || '',
-          cleanModel,
-          status,
-          joinCode,
-          '',
-          now,
-          expiresAt,
-          trialDays,
-          maxDevices
-        ]
-      );
+      const regTxResult = await withTransaction(async (client) => {
+        const { rows } = await client.query(
+          `INSERT INTO users (
+            phone_no, username, business_name, business_type, address, role,
+            password_hash, device_id, devices, device_details,
+            last_login_at, last_login_device, last_login_model,
+            status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+          ON CONFLICT (phone_no) DO NOTHING
+          RETURNING phone_no, username, business_name, business_type, address, role,
+                    device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
+                    status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices`,
+          [
+            phoneNo,
+            username,
+            businessName || '',
+            businessType || '',
+            address || '',
+            finalRole,
+            hashedPassword,
+            deviceId || '',
+            JSON.stringify(initialDevices),
+            JSON.stringify(initialDeviceDetails),
+            now,
+            deviceId || '',
+            cleanModel,
+            status,
+            joinCode,
+            '',
+            now,
+            expiresAt,
+            trialDays,
+            maxDevices
+          ]
+        );
+        if (rows.length === 0) {
+          return { conflict: true };
+        }
+        const session = await createUserSession(phoneNo, deviceId || '', cleanModel, client);
+        return { conflict: false, userRow: rows[0], session };
+      });
 
-      const session = await createUserSession(phoneNo, deviceId || '', cleanModel);
+      if (regTxResult.conflict) {
+        return sendJson(res, 409, {
+          success: false,
+          status: 'already_exists',
+          message: 'ဤဖုန်းနံပါတ်ဖြင့် အကောင့်ပြုလုပ်ပြီးသားဖြစ်ပါသည် (This phone number is already registered)'
+        });
+      }
+      const rows = [regTxResult.userRow];
+      const session = regTxResult.session;
       console.log(`[USER] Registered new ${finalRole} user in PostgreSQL: ${phoneNo} (${businessName || username}, model=${cleanModel || 'N/A'}, trialEnabled=${trialEnabled}, status=${status})`);
       const regMsg = finalRole === 'MANAGER'
         ? 'Manager account created. Awaiting Main Admin approval.'
@@ -2993,6 +3223,7 @@ const server = http.createServer(async (req, res) => {
           branchPhone: it.user_phone,
           voucherId: it.voucher_id,
           productId: Number(it.product_id) || 0,
+          productKey: it.product_key || '',
           productName: it.product_name || '',
           quantity: Number(it.quantity) || 1,
           purchasePrice: Number(it.purchase_price) || 0,
@@ -3206,15 +3437,40 @@ const server = http.createServer(async (req, res) => {
 
       clearFailedAttempts(rateKey);
 
-      // Upgrade legacy plaintext passwords seamlessly on verified login
-      if (!isScryptHash(user.password_hash)) {
-        const upgraded = hashPassword(password);
-        await pool.query(`UPDATE users SET password_hash = $1 WHERE phone_no = $2`, [upgraded, user.phone_no]);
-        user.password_hash = upgraded;
+      const cleanModel = String(phoneModel || '').trim().slice(0, 80);
+      const loginTxResult = await withTransaction(async (client) => {
+        const { rows: lockedRows } = await client.query(
+          `SELECT * FROM users WHERE phone_no = $1 FOR UPDATE`,
+          [user.phone_no]
+        );
+        const lockedUser = lockedRows[0];
+        if (!lockedUser) {
+          return { notFound: true };
+        }
+        // Upgrade legacy plaintext passwords seamlessly inside the lock
+        if (!isScryptHash(lockedUser.password_hash)) {
+          const upgraded = hashPassword(password);
+          await client.query(`UPDATE users SET password_hash = $1 WHERE phone_no = $2`, [upgraded, lockedUser.phone_no]);
+          lockedUser.password_hash = upgraded;
+        }
+        const evalResult = await evaluateUserAccess(client, lockedUser, deviceId, cleanModel, true);
+        if (!evalResult.allowed) {
+          return { user: lockedUser, evalResult, session: null };
+        }
+        const session = await createUserSession(lockedUser.phone_no, deviceId || '', cleanModel, client);
+        return { user: lockedUser, evalResult, session };
+      });
+
+      if (loginTxResult.notFound) {
+        return sendJson(res, 404, {
+          success: false,
+          status: 'not_found',
+          message: 'ဤဖုန်းနံပါတ်ဖြင့် အကောင့်ဖွင့်ထားခြင်း မရှိပါ (Account not registered)။ ကျေးဇူးပြု၍ အကောင့်အသစ်ဖွင့်ပါ။'
+        });
       }
 
-      const cleanModel = String(phoneModel || '').trim().slice(0, 80);
-      const evalResult = await evaluateUserAccess(pool, user, deviceId, cleanModel, true);
+      const activeUser = loginTxResult.user;
+      const evalResult = loginTxResult.evalResult;
       const sc = await getSupportContactSettings(pool);
       if (!evalResult.allowed) {
         return sendJson(res, 200, {
@@ -3231,19 +3487,19 @@ const server = http.createServer(async (req, res) => {
           supportTelegram: sc.supportTelegram,
           supportMessenger: sc.supportMessenger,
           user: {
-            phoneNo: user.phone_no,
-            username: user.username,
-            businessName: user.business_name,
-            role: user.role || 'ADMIN',
-            joinCode: user.join_code || '',
-            adminPhone: user.admin_phone || '',
+            phoneNo: activeUser.phone_no,
+            username: activeUser.username,
+            businessName: activeUser.business_name,
+            role: activeUser.role || 'ADMIN',
+            joinCode: activeUser.join_code || '',
+            adminPhone: activeUser.admin_phone || '',
             status: evalResult.status,
             expiresAt: evalResult.expiresAt
           }
         });
       }
 
-      const session = await createUserSession(user.phone_no, deviceId || '', cleanModel);
+      const session = loginTxResult.session;
 
       return sendJson(res, 200, {
         success: true,
@@ -3680,7 +3936,8 @@ const server = http.createServer(async (req, res) => {
         );
         return sendJson(res, 200, { success: true, message: 'Telegram သို့ Test Backup ဖိုင် (.json.gz) အောင်မြင်စွာ ပို့ပြီးပါပြီ!' });
       } catch (err) {
-        return sendJson(res, 400, { success: false, message: 'Telegram သို့ ပို့၍မရပါ: ' + err.message });
+        console.error('[TELEGRAM TEST ERROR]', err && err.stack ? err.stack : err);
+        return sendJson(res, 400, { success: false, message: 'Telegram သို့ ပို့၍မရပါ (Bot Token, Chat ID သို့မဟုတ် အင်တာနက်ချိတ်ဆက်မှုကို စစ်ဆေးပါ)' });
       }
     }
 
@@ -4723,14 +4980,15 @@ const server = http.createServer(async (req, res) => {
         const uName = String(vi.unit_name !== undefined ? vi.unit_name : (vi.unitName || '')).trim();
         const rawFactor = vi.conversion_factor !== undefined ? vi.conversion_factor : vi.conversionFactor;
         const factor = Math.max(1, parseInt(rawFactor, 10) || 1);
+        const pKey = String(vi.product_key !== undefined ? vi.product_key : (vi.productKey || '')).trim();
         await client.query(
           `INSERT INTO cloud_voucher_items (
-            user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor, product_key
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
           [
             up, vi.voucher_id, Number(vi.product_id) || 0, vi.product_name || '',
             Number(vi.quantity) || 1, Number(vi.purchase_price) || 0, Number(vi.selling_price) || 0,
-            uName, factor
+            uName, factor, pKey
           ]
         );
       }
@@ -4813,11 +5071,12 @@ const server = http.createServer(async (req, res) => {
         if (!up) continue;
         await client.query(
           `INSERT INTO cloud_stock_adjustments (
-            user_phone, product_id, product_name, adjustment_type, reason_title,
+            user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
             description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
           [
-            up, Number(sa.product_id) || 0, sa.product_name || '', sa.adjustment_type || 'STOCK_OUT',
+            up, String(sa.product_key !== undefined ? sa.product_key : (sa.productKey || '')).trim(),
+            Number(sa.product_id) || 0, sa.product_name || '', sa.adjustment_type || 'STOCK_OUT',
             sa.reason_title || '', sa.description || '', Number(sa.quantity) || 0,
             Number(sa.before_quantity) || 0, Number(sa.after_quantity) || 0,
             Number(sa.timestamp) || Date.now(), sa.adjusted_by || ''
@@ -4896,8 +5155,8 @@ const server = http.createServer(async (req, res) => {
               phone_no, username, business_name, business_type, address, role,
               password_hash, device_id, devices, device_details,
               last_login_at, last_login_device, last_login_model,
-              status, join_code, admin_phone, created_at, expires_at, trial_days
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+              status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
             [
               u.phone_no, u.username || 'User', u.business_name || '', u.business_type || '',
               u.address || '', u.role || 'ADMIN', passVal, u.device_id || '',
@@ -4905,7 +5164,7 @@ const server = http.createServer(async (req, res) => {
               u.last_login_device || '', u.last_login_model || '',
               u.status || 'on', u.join_code || '', u.admin_phone || '',
               Number(u.created_at) || now, Number(u.expires_at) || (now + SEVEN_DAYS_MS),
-              Number(u.trial_days) || 7
+              Number(u.trial_days) || 7, getEffectiveMaxDevices(u)
             ]
           );
         }
@@ -5082,6 +5341,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, targetPhone);
         const { rows: existingAdminRows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [targetPhone]);
         if (existingAdminRows.length === 0) {
           const u = backup.user || {};
@@ -5090,8 +5350,8 @@ const server = http.createServer(async (req, res) => {
               phone_no, username, business_name, business_type, address, role,
               password_hash, device_id, devices, device_details,
               last_login_at, last_login_device, last_login_model,
-              status, join_code, admin_phone, created_at, expires_at, trial_days
-            ) VALUES ($1,$2,$3,$4,$5,'ADMIN',$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,'','',$14,$15,$16)`,
+              status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
+            ) VALUES ($1,$2,$3,$4,$5,'ADMIN',$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,'','',$14,$15,$16,$17)`,
             [
               targetPhone,
               u.username || 'User',
@@ -5108,7 +5368,8 @@ const server = http.createServer(async (req, res) => {
               u.status || 'on',
               Number(u.created_at) || now,
               Number(u.expires_at) || (now + SEVEN_DAYS_MS),
-              Number(u.trial_days) || 7
+              Number(u.trial_days) || 7,
+              getEffectiveMaxDevices(u)
             ]
           );
         }
@@ -5122,8 +5383,8 @@ const server = http.createServer(async (req, res) => {
                 `INSERT INTO users (
                   phone_no, username, business_name, business_type, address, role,
                   password_hash, device_id, devices, device_details,
-                  status, join_code, admin_phone, created_at, expires_at, trial_days
-                ) VALUES ($1,$2,$3,$4,$5,'CASHIER',$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15)`,
+                  status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
+                ) VALUES ($1,$2,$3,$4,$5,'CASHIER',$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15,$16)`,
                 [
                   c.phone_no,
                   c.username || 'Cashier',
@@ -5139,7 +5400,8 @@ const server = http.createServer(async (req, res) => {
                   targetPhone,
                   Number(c.created_at) || now,
                   Number(c.expires_at) || (now + SEVEN_DAYS_MS),
-                  Number(c.trial_days) || 7
+                  Number(c.trial_days) || 7,
+                  getEffectiveMaxDevices(c)
                 ]
               );
               restoredCashiers++;
@@ -5317,7 +5579,7 @@ const server = http.createServer(async (req, res) => {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
-      const body = await parseJsonBody(req).catch(() => ({}));
+      const body = await parseJsonBody(req);
       const requestedPhones = Array.isArray(body?.phones)
         ? body.phones.map(p => String(p || '').trim()).filter(Boolean)
         : null;
@@ -5430,7 +5692,7 @@ const server = http.createServer(async (req, res) => {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
-      const body = await parseJsonBody(req).catch(() => ({}));
+      const body = await parseJsonBody(req);
       const userPhone = String(body?.userPhone ?? '');
       const productKey = String(body?.productKey || '');
       if (!productKey) {
@@ -5567,11 +5829,12 @@ const server = http.createServer(async (req, res) => {
 
       const body = await parseJsonBody(req);
       const rawPhone = String(body.userPhone || body.phoneNo || '').trim();
+      const productKey = String(body.productKey || body.product_key || '').trim();
       const productId = body.productId !== undefined && body.productId !== null && Number(body.productId) > 0 ? Number(body.productId) : null;
       const productName = String(body.productName || body.name || '').trim();
 
-      if (!rawPhone || (!productId && !productName)) {
-        return sendJson(res, 400, { success: false, message: 'userPhone နှင့် productId သို့မဟုတ် productName လိုအပ်ပါသည်' });
+      if (!rawPhone || (!productKey && !productId && !productName)) {
+        return sendJson(res, 400, { success: false, message: 'userPhone နှင့် productKey သို့မဟုတ် productName လိုအပ်ပါသည်' });
       }
 
       const targetPhone = await resolveTenantPhone(pool, rawPhone);
@@ -5579,15 +5842,7 @@ const server = http.createServer(async (req, res) => {
       const now = Date.now();
 
       const updatedRow = await withTransaction(async (client) => {
-        const { rows } = await client.query(
-          `SELECT * FROM cloud_products
-           WHERE user_phone = $1
-             AND (($2::bigint IS NOT NULL AND product_id = $2) OR ($3 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3))))
-           ORDER BY CASE WHEN ($2::bigint IS NOT NULL AND product_id = $2) THEN 0 ELSE 1 END
-           LIMIT 1`,
-          [targetPhone, productId, productName]
-        );
-        const target = rows[0];
+        const target = await findCloudProductByIdentity(client, targetPhone, { productKey, productName, productId });
         if (!target) return null;
 
         const nextBaseUnit = body.baseUnit !== undefined && String(body.baseUnit).trim()
@@ -5632,11 +5887,12 @@ const server = http.createServer(async (req, res) => {
 
       const body = await parseJsonBody(req);
       const rawPhone = String(body.userPhone || body.phoneNo || '').trim();
+      const productKey = String(body.productKey || body.product_key || '').trim();
       const productId = body.productId !== undefined && body.productId !== null && Number(body.productId) > 0 ? Number(body.productId) : null;
       const productName = String(body.productName || body.name || '').trim();
 
-      if (!rawPhone || (!productId && !productName)) {
-        return sendJson(res, 400, { success: false, message: 'userPhone နှင့် productId သို့မဟုတ် productName လိုအပ်ပါသည်' });
+      if (!rawPhone || (!productKey && !productId && !productName)) {
+        return sendJson(res, 400, { success: false, message: 'userPhone နှင့် productKey သို့မဟုတ် productName လိုအပ်ပါသည်' });
       }
 
       const targetPhone = await resolveTenantPhone(pool, rawPhone);
@@ -5648,20 +5904,15 @@ const server = http.createServer(async (req, res) => {
         try {
           parsedImg = parseCompressedImagePayload(targetPhone, body.imageBase64, body.mimeType || 'image/jpeg');
         } catch (imgErr) {
-          return sendJson(res, 400, { success: false, message: imgErr.message });
+          if (!imgErr?.isValidationError) {
+            console.error('[ADMIN IMAGE PARSE ERROR]', imgErr && imgErr.stack ? imgErr.stack : imgErr);
+          }
+          return sendJson(res, 400, { success: false, message: imgErr?.isValidationError ? imgErr.message : 'Invalid image payload' });
         }
       }
 
       const updatedRow = await withTransaction(async (client) => {
-        const { rows } = await client.query(
-          `SELECT * FROM cloud_products
-           WHERE user_phone = $1
-             AND (($2::bigint IS NOT NULL AND product_id = $2) OR ($3 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3))))
-           ORDER BY CASE WHEN ($2::bigint IS NOT NULL AND product_id = $2) THEN 0 ELSE 1 END
-           LIMIT 1`,
-          [targetPhone, productId, productName]
-        );
-        const target = rows[0];
+        const target = await findCloudProductByIdentity(client, targetPhone, { productKey, productName, productId });
         if (!target) return null;
 
         const previousImageUri = target.image_uri || '';
@@ -5760,6 +6011,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, userPhone);
         await upsertVoucherAndItems(client, userPhone, voucher, items || []);
         const rNo = voucher.receiptNo || voucher.receipt_no;
         if (rNo) {
@@ -5796,6 +6048,7 @@ const server = http.createServer(async (req, res) => {
 
       let count = 0;
       await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, userPhone);
         const syncedReceiptNos = [];
         for (const entry of vouchers) {
           const v = entry.voucher || entry;
@@ -5833,6 +6086,7 @@ const server = http.createServer(async (req, res) => {
       }
       const userPhone = auth.tenantPhone;
       const rawUri = String(body?.imageUri || '').trim();
+      const productKey = String(body?.productKey || body?.product_key || '').trim();
       const productId = body?.productId !== undefined && body?.productId !== null && Number(body.productId) > 0
         ? Number(body.productId)
         : null;
@@ -5845,17 +6099,18 @@ const server = http.createServer(async (req, res) => {
 
       const deleted = await withTransaction(async (client) => {
         const normalized = normalizeStoredImageUrl(rawUri, userPhone);
-        if (clearProductUri && (productId || productName)) {
-          await client.query(
-            `UPDATE cloud_products
-             SET image_uri = '', updated_at = $1
-             WHERE user_phone = $2
-               AND (($3::bigint IS NOT NULL AND product_id = $3) OR ($4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4))))
-               AND (image_uri = $5 OR image_uri = $6)`,
-            [Date.now(), userPhone, productId, productName, rawUri, normalized]
-          );
+        if (clearProductUri && (productKey || productId || productName)) {
+          const target = await findCloudProductByIdentity(client, userPhone, { productKey, productName, productId });
+          if (target && (target.image_uri === rawUri || target.image_uri === normalized)) {
+            await client.query(
+              `UPDATE cloud_products
+               SET image_uri = '', updated_at = $1
+               WHERE user_phone = $2 AND product_key = $3`,
+              [Date.now(), userPhone, target.product_key]
+            );
+          }
         }
-        return deleteUnusedProductImageFile(client, rawUri, userPhone, productId, productName);
+        return deleteUnusedProductImageFile(client, rawUri, userPhone, productId, productName, productKey);
       });
 
       return sendJson(res, 200, {
@@ -5875,6 +6130,7 @@ const server = http.createServer(async (req, res) => {
       }
       const userPhone = auth.tenantPhone;
       const previousImageUri = String(body?.previousImageUri || '').trim();
+      const productKey = String(body?.productKey || body?.product_key || '').trim();
       const productId = body?.productId !== undefined && body?.productId !== null && Number(body.productId) > 0
         ? Number(body.productId)
         : null;
@@ -5884,7 +6140,10 @@ const server = http.createServer(async (req, res) => {
       try {
         parsedImg = parseCompressedImagePayload(userPhone, body?.imageBase64, body?.mimeType || 'image/jpeg');
       } catch (imgErr) {
-        return sendJson(res, 400, { success: false, message: imgErr.message });
+        if (!imgErr?.isValidationError) {
+          console.error('[SYNC IMAGE PARSE ERROR]', imgErr && imgErr.stack ? imgErr.stack : imgErr);
+        }
+        return sendJson(res, 400, { success: false, message: imgErr?.isValidationError ? imgErr.message : 'Invalid image payload' });
       }
 
       const now = Date.now();
@@ -5896,7 +6155,7 @@ const server = http.createServer(async (req, res) => {
         const normalizedPrev = normalizeStoredImageUrl(previousImageUri, userPhone);
         if (normalizedPrev && normalizedPrev !== imageUrl) {
           await withTransaction(async (client) => {
-            await deleteUnusedProductImageFile(client, previousImageUri, userPhone, productId, productName);
+            await deleteUnusedProductImageFile(client, previousImageUri, userPhone, productId, productName, productKey);
           });
         }
       }
@@ -5940,41 +6199,134 @@ const server = http.createServer(async (req, res) => {
       }
 
       await withTransaction(async (client) => {
+        await deduplicateUserCloudProducts(client, userPhone);
         const now = Date.now();
+        const seenSyncedBatchKeys = new Set();
         for (const p of products) {
           const pId = p.id !== undefined && p.id !== null && Number(p.id) > 0 ? Number(p.id) : null;
+          const pKey = String(p.productKey || p.product_key || '').trim();
           const pName = (p.name || '').trim();
           if (!pName) continue;
+          const normName = normalizeProductNameKey(pName);
+          const batchIdentity = pKey || normName;
+          if (seenSyncedBatchKeys.has(batchIdentity)) continue;
+          seenSyncedBatchKeys.add(batchIdentity);
+
+          const oldName = String(p.oldName || p.old_name || '').trim();
+          const normOldName = normalizeProductNameKey(oldName);
 
           // Clear deletion tombstone if this product is explicitly synced/restored
           await client.query(
             `DELETE FROM cloud_deleted_entities
              WHERE user_phone = $1 AND entity_type = 'product'
-               AND (LOWER(TRIM(entity_key)) = LOWER($2) OR ($3 <> '' AND entity_key = $3))`,
-            [userPhone, pName, pId ? String(pId) : '']
+               AND (($2 <> '' AND entity_key = $2) OR LOWER(TRIM(entity_key)) = LOWER($3))`,
+            [userPhone, pKey, pName]
           );
 
-          const { rows: existingRows } = await client.query(
-            `SELECT * FROM cloud_products
-             WHERE user_phone = $1
-               AND (LOWER(TRIM(name)) = LOWER(TRIM($3)) OR ($2::bigint IS NOT NULL AND product_id = $2))
-             ORDER BY CASE WHEN LOWER(TRIM(name)) = LOWER(TRIM($3)) THEN 0 ELSE 1 END
-             LIMIT 1`,
-            [userPhone, pId, pName]
-          );
+          let existingRows = [];
+          if (pKey) {
+            const byKeyRes = await client.query(
+              `SELECT * FROM cloud_products WHERE user_phone = $1 AND product_key = $2 LIMIT 1`,
+              [userPhone, pKey]
+            );
+            existingRows = byKeyRes.rows;
+          }
+
+          let renamedFromOld = false;
+          if (existingRows.length === 0 && normOldName && normOldName !== normName) {
+            const oldRes = await client.query(
+              `SELECT * FROM cloud_products
+               WHERE user_phone = $1
+                 AND LOWER(TRIM(name)) = LOWER(TRIM($2))
+               ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC
+               LIMIT 1`,
+              [userPhone, oldName]
+            );
+            if (oldRes.rows.length > 0) {
+              existingRows = oldRes.rows;
+              renamedFromOld = true;
+            }
+          }
+
+          if (existingRows.length === 0) {
+            const byNameRes = await client.query(
+              `SELECT * FROM cloud_products
+               WHERE user_phone = $1
+                 AND LOWER(TRIM(name)) = LOWER(TRIM($2))
+               ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC`,
+              [userPhone, pName]
+            );
+            if (byNameRes.rows.length > 0) {
+              const incomingSnapshot = {
+                product_key: pKey || 'legacy',
+                barcode: p.barcode !== undefined ? p.barcode : '',
+                selling_price: p.sellingPrice !== undefined ? Number(p.sellingPrice) : Number(p.selling_price || 0),
+                purchase_price: p.purchasePrice !== undefined ? Number(p.purchasePrice) : Number(p.purchase_price || 0),
+                group_name: p.groupName !== undefined ? p.groupName : (p.group_name || ''),
+                unit: p.unit !== undefined ? p.unit : ''
+              };
+              const compatible = byNameRes.rows.find(row =>
+                !pKey || !String(row.product_key || '').startsWith('prd_') || isDuplicateProductSnapshot(incomingSnapshot, row)
+              );
+              if (compatible) {
+                existingRows = [compatible];
+              }
+            }
+          }
 
           const existing = existingRows[0];
           const incomingUnitPrices = (p.unitPrices !== undefined || p.unit_prices !== undefined)
             ? normalizeUnitPrices(p.unitPrices !== undefined ? p.unitPrices : p.unit_prices)
             : null;
           if (existing) {
+            // Upgrade legacy non-UUID key to permanent prd_ UUID key when provided and unused
+            const existingKey = String(existing.product_key || '').trim();
+            const targetProductKey = (pKey && !existingKey.startsWith('prd_')) ? pKey : existingKey;
+            if (targetProductKey && targetProductKey !== existingKey) {
+              await client.query(
+                `UPDATE cloud_voucher_items SET product_key = $1 WHERE user_phone = $2 AND product_key = $3`,
+                [targetProductKey, userPhone, existingKey]
+              );
+              await client.query(
+                `UPDATE cloud_stock_adjustments SET product_key = $1 WHERE user_phone = $2 AND product_key = $3`,
+                [targetProductKey, userPhone, existingKey]
+              );
+            }
+
+            const existingNormName = normalizeProductNameKey(existing.name);
+            if (renamedFromOld || (existingNormName && existingNormName !== normName)) {
+              const prevNameForItems = renamedFromOld ? oldName : existing.name;
+              await client.query(
+                `UPDATE cloud_voucher_items
+                 SET product_name = $1,
+                     product_key = CASE WHEN product_key = '' THEN $3 ELSE product_key END
+                 WHERE user_phone = $2
+                   AND (
+                     product_key = $3
+                     OR (product_key = '' AND LOWER(TRIM(product_name)) = LOWER(TRIM($4)))
+                   )`,
+                [pName, userPhone, targetProductKey, prevNameForItems]
+              );
+              await client.query(
+                `UPDATE cloud_stock_adjustments
+                 SET product_name = $1,
+                     product_key = CASE WHEN product_key = '' THEN $3 ELSE product_key END
+                 WHERE user_phone = $2
+                   AND (
+                     product_key = $3
+                     OR (product_key = '' AND LOWER(TRIM(product_name)) = LOWER(TRIM($4)))
+                   )`,
+                [pName, userPhone, targetProductKey, prevNameForItems]
+              );
+            }
+
             const oldQty = Number(existing.quantity) || 0;
             let newInitialQty = Number(existing.initial_quantity !== null && existing.initial_quantity !== undefined ? existing.initial_quantity : oldQty) || 0;
             let newQty = oldQty;
             const incomingQty = (p.quantity !== undefined && p.quantity !== null) ? Number(p.quantity) : oldQty;
 
             if (p.isManualStockAdjustment === true && incomingQty !== oldQty && !isNaN(incomingQty)) {
-              const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, pId || existing.product_id, pName);
+              const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, existing.product_id || pId, pName, targetProductKey);
               newInitialQty = incomingQty + soldSoFar - purchasedSoFar;
               newQty = Math.max(0, incomingQty);
             }
@@ -5990,7 +6342,8 @@ const server = http.createServer(async (req, res) => {
 
             await client.query(
               `UPDATE cloud_products SET
-                product_id = COALESCE($1, product_id),
+                product_key = $20,
+                product_id = COALESCE(product_id, $1),
                 name = $2,
                 group_name = $3,
                 purchase_price = $4,
@@ -6027,15 +6380,28 @@ const server = http.createServer(async (req, res) => {
                 JSON.stringify(finalUnitPrices),
                 now,
                 userPhone,
-                existing.product_key
+                existingKey,
+                targetProductKey
               ]
             );
             if (previousImageUri && previousImageUri !== nextImageUri) {
               await deleteUnusedProductImageFile(client, previousImageUri, userPhone);
             }
           } else {
-            const newKey = pId ? String(pId) : pName;
-            const initialQty = Number(p.quantity) || 0;
+            let newKey = pKey || `prd_${crypto.randomUUID()}`;
+            const keyCheck = await client.query(
+              `SELECT name FROM cloud_products WHERE user_phone = $1 AND product_key = $2 LIMIT 1`,
+              [userPhone, newKey]
+            );
+            if (keyCheck.rows.length > 0 && normalizeProductNameKey(keyCheck.rows[0].name) !== normName) {
+              newKey = `prd_${crypto.randomUUID()}`;
+            }
+
+            const incomingQty = Math.max(0, Number(p.quantity) || 0);
+            // Back-calculate baseline initial_quantity so offline-created products synced alongside
+            // Step-1 vouchers NEVER double-add purchases or double-subtract sales!
+            const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, pId, pName, newKey);
+            const initialQty = incomingQty + soldSoFar - purchasedSoFar;
             const finalUnitPrices = incomingUnitPrices !== null ? incomingUnitPrices : [];
             await client.query(
               `INSERT INTO cloud_products (
@@ -6053,6 +6419,8 @@ const server = http.createServer(async (req, res) => {
                 note = EXCLUDED.note,
                 track_stock = EXCLUDED.track_stock,
                 barcode = EXCLUDED.barcode,
+                quantity = EXCLUDED.quantity,
+                initial_quantity = EXCLUDED.initial_quantity,
                 alert_quantity = EXCLUDED.alert_quantity,
                 image_uri = EXCLUDED.image_uri,
                 expire_date = EXCLUDED.expire_date,
@@ -6071,7 +6439,7 @@ const server = http.createServer(async (req, res) => {
                 p.note || '',
                 p.trackStock !== undefined ? !!p.trackStock : true,
                 p.barcode || '',
-                initialQty,
+                incomingQty,
                 initialQty,
                 Number(p.alertQuantity !== undefined ? p.alertQuantity : p.alert_quantity) || 0,
                 normalizeStoredImageUrl(p.imageUri || '', userPhone),
@@ -6105,6 +6473,8 @@ const server = http.createServer(async (req, res) => {
       }
       const userPhone = auth.tenantPhone;
       const {
+        productKey,
+        product_key,
         productId,
         productName,
         newQuantity,
@@ -6119,22 +6489,16 @@ const server = http.createServer(async (req, res) => {
         adjustedBy
       } = body;
 
-      if ((productId || productName) && newQuantity !== undefined) {
+      const pKey = String(productKey || product_key || '').trim();
+      if ((pKey || productId || productName) && newQuantity !== undefined) {
         const incomingQty = Number(newQuantity);
         if (!isNaN(incomingQty)) {
           await withTransaction(async (client) => {
             const pId = productId ? Number(productId) : null;
             const pName = productName ? String(productName).trim() : '';
-            const { rows } = await client.query(
-              `SELECT * FROM cloud_products
-               WHERE user_phone = $1
-                 AND (($2::bigint IS NOT NULL AND product_id = $2) OR ($3 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3))))
-               LIMIT 1`,
-              [userPhone, pId, pName]
-            );
-            const target = rows[0];
+            const target = await findCloudProductByIdentity(client, userPhone, { productKey: pKey, productName: pName, productId: pId });
             if (target) {
-              const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, pId || target.product_id, pName || target.name);
+              const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, target.product_id || pId, target.name || pName, target.product_key);
               const adjustedBaseline = incomingQty + soldSoFar - purchasedSoFar;
               const safeQty = Math.max(0, incomingQty);
               const alertQty = newAlertQuantity !== undefined ? (Number(newAlertQuantity) || 0) : target.alert_quantity;
@@ -6153,20 +6517,24 @@ const server = http.createServer(async (req, res) => {
             const adjTs = Number(timestamp) || 0;
             if ((adjTypeStr === 'STOCK_IN' || adjTypeStr === 'STOCK_OUT') && adjDelta > 0 && adjTs > 0) {
               const resolvedName = pName || target?.name || '';
+              const resolvedKey = pKey || target?.product_key || '';
               const existingAdj = await client.query(
                 `SELECT id FROM cloud_stock_adjustments
-                 WHERE user_phone = $1 AND timestamp = $2 AND LOWER(TRIM(product_name)) = LOWER(TRIM($3)) AND adjustment_type = $4 AND quantity = $5
+                 WHERE user_phone = $1 AND timestamp = $2
+                   AND (($3 <> '' AND product_key = $3) OR LOWER(TRIM(product_name)) = LOWER(TRIM($4)))
+                   AND adjustment_type = $5 AND quantity = $6
                  LIMIT 1`,
-                [userPhone, adjTs, resolvedName, adjTypeStr, adjDelta]
+                [userPhone, adjTs, resolvedKey, resolvedName, adjTypeStr, adjDelta]
               );
               if (existingAdj.rows.length === 0) {
                 await client.query(
                   `INSERT INTO cloud_stock_adjustments (
-                    user_phone, product_id, product_name, adjustment_type, reason_title,
+                    user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
                     description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
                   [
                     userPhone,
+                    resolvedKey,
                     pId || (target ? Number(target.product_id) : 0) || 0,
                     resolvedName,
                     adjTypeStr,
@@ -6182,7 +6550,7 @@ const server = http.createServer(async (req, res) => {
               }
             }
           });
-          console.log(`[SYNC PG] Stock adjusted explicitly on cloud for ${userPhone}: ${productName || productId} -> ${incomingQty}`);
+          console.log(`[SYNC PG] Stock adjusted explicitly on cloud for ${userPhone}: ${pKey || productName || productId} -> ${incomingQty}`);
           return sendJson(res, 200, { success: true, message: 'Stock adjusted on cloud', quantity: incomingQty });
         }
       }
@@ -6198,28 +6566,51 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { success: false, message: 'Admin သို့မဟုတ် Manager အကောင့်ဖြင့်သာ ကုန်ပစ္စည်း ဖျက်နိုင်ပါသည်' });
       }
       const userPhone = auth.tenantPhone;
-      const { productId, productName } = body;
+      const { productKey, product_key, productId, productName } = body;
 
       await withTransaction(async (client) => {
+        const cleanPKey = String(productKey || product_key || '').trim();
+        const cleanPName = productName ? String(productName).trim() : '';
+        const cleanPId = productId ? Number(productId) : null;
         const { rows: oldImgs } = await client.query(
-          `SELECT image_uri FROM cloud_products
+          `SELECT product_key, image_uri FROM cloud_products
            WHERE user_phone = $1
-             AND (($2::bigint IS NOT NULL AND product_id = $2) OR ($3 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3))))`,
-          [userPhone, productId ? Number(productId) : null, productName || '']
+             AND (
+               ($2 <> '' AND (product_key = $2 OR (product_key NOT LIKE 'prd_%' AND $4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4)))))
+               OR ($2 = '' AND (($4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4))) OR ($4 = '' AND $3::bigint IS NOT NULL AND product_id = $3)))
+             )`,
+          [userPhone, cleanPKey, cleanPId, cleanPName]
         );
+        const deletedKeys = oldImgs.map(r => r.product_key).filter(Boolean);
         await client.query(
           `DELETE FROM cloud_products
            WHERE user_phone = $1
-             AND (($2::bigint IS NOT NULL AND product_id = $2) OR ($3 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3))))`,
-          [userPhone, productId ? Number(productId) : null, productName || '']
+             AND (
+               ($2 <> '' AND (product_key = $2 OR (product_key NOT LIKE 'prd_%' AND $4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4)))))
+               OR ($2 = '' AND (($4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4))) OR ($4 = '' AND $3::bigint IS NOT NULL AND product_id = $3)))
+             )`,
+          [userPhone, cleanPKey, cleanPId, cleanPName]
         );
         for (const row of oldImgs) {
           if (row.image_uri) {
             await deleteUnusedProductImageFile(client, row.image_uri, userPhone);
           }
         }
+        let sameNameRemaining = false;
+        if (cleanPName) {
+          const remRes = await client.query(
+            `SELECT 1 FROM cloud_products WHERE user_phone = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2)) LIMIT 1`,
+            [userPhone, cleanPName]
+          );
+          sameNameRemaining = remRes.rows.length > 0;
+        }
         const now = Date.now();
-        for (const t of [productName ? String(productName).trim() : null, productId ? String(productId) : null].filter(Boolean)) {
+        const tombstones = new Set();
+        if (cleanPKey) tombstones.add(cleanPKey);
+        deletedKeys.forEach(k => tombstones.add(k));
+        if (cleanPName && !sameNameRemaining) tombstones.add(cleanPName);
+        if (tombstones.size === 0 && cleanPId) tombstones.add(String(cleanPId));
+        for (const t of tombstones) {
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
              VALUES ($1, 'product', $2, $3)
@@ -6228,7 +6619,7 @@ const server = http.createServer(async (req, res) => {
           );
         }
       });
-      console.log(`[SYNC PG] Deleted product on cloud: id=${productId}, name=${productName} for ${userPhone}`);
+      console.log(`[SYNC PG] Deleted product on cloud: key=${productKey || product_key}, id=${productId}, name=${productName} for ${userPhone}`);
       return sendJson(res, 200, { success: true, message: 'Product deleted from cloud' });
     }
 
@@ -6241,25 +6632,77 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { success: false, message: 'Admin သို့မဟုတ် Manager အကောင့်ဖြင့်သာ ကုန်ပစ္စည်းများ ဖျက်နိုင်ပါသည်' });
       }
       const userPhone = auth.tenantPhone;
-      const { productIds, productNames } = body;
+      const { productKeys, productIds, productNames } = body;
 
-      const ids = Array.isArray(productIds) ? productIds.map(Number).filter(n => !isNaN(n)) : [];
-      const idStrs = Array.isArray(productIds) ? productIds.map(String) : [];
+      const keys = Array.isArray(productKeys) ? productKeys.map(s => String(s).trim()).filter(Boolean) : [];
+      const ids = Array.isArray(productIds) ? productIds.map(Number).filter(n => !isNaN(n) && n > 0) : [];
+      const idStrs = ids.map(String);
       const names = Array.isArray(productNames) ? productNames.map(s => String(s).trim()).filter(Boolean) : [];
+      const normNames = names.map(s => s.toLowerCase());
 
       await withTransaction(async (client) => {
-        await client.query(
-          `DELETE FROM cloud_products
-           WHERE user_phone = $1
-             AND (
-               product_key = ANY($2::text[])
-               OR product_id = ANY($3::bigint[])
-               OR name = ANY($4::text[])
-             )`,
-          [userPhone, idStrs, ids, names]
-        );
+        let deletedImgs = [];
+        if (keys.length > 0) {
+          const resRows = await client.query(
+            `SELECT image_uri FROM cloud_products
+             WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR (product_key NOT LIKE 'prd_%' AND LOWER(TRIM(name)) = ANY($3::text[])))`,
+            [userPhone, keys, normNames]
+          );
+          deletedImgs = resRows.rows;
+          await client.query(
+            `DELETE FROM cloud_products
+             WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR (product_key NOT LIKE 'prd_%' AND LOWER(TRIM(name)) = ANY($3::text[])))`,
+            [userPhone, keys, normNames]
+          );
+        } else if (normNames.length > 0) {
+          const resRows = await client.query(
+            `SELECT image_uri FROM cloud_products WHERE user_phone = $1 AND LOWER(TRIM(name)) = ANY($2::text[])`,
+            [userPhone, normNames]
+          );
+          deletedImgs = resRows.rows;
+          await client.query(
+            `DELETE FROM cloud_products
+             WHERE user_phone = $1 AND LOWER(TRIM(name)) = ANY($2::text[])`,
+            [userPhone, normNames]
+          );
+        } else if (ids.length > 0) {
+          const resRows = await client.query(
+            `SELECT image_uri FROM cloud_products WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR product_id = ANY($3::bigint[]))`,
+            [userPhone, idStrs, ids]
+          );
+          deletedImgs = resRows.rows;
+          await client.query(
+            `DELETE FROM cloud_products
+             WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR product_id = ANY($3::bigint[]))`,
+            [userPhone, idStrs, ids]
+          );
+        }
+        for (const row of deletedImgs) {
+          if (row.image_uri) {
+            await deleteUnusedProductImageFile(client, row.image_uri, userPhone);
+          }
+        }
         const now = Date.now();
-        for (const t of [...names, ...idStrs].filter(Boolean)) {
+        const tombstones = new Set(keys);
+        if (names.length > 0) {
+          if (keys.length > 0) {
+            const { rows: remRows } = await client.query(
+              `SELECT LOWER(TRIM(name)) AS n FROM cloud_products WHERE user_phone = $1 AND LOWER(TRIM(name)) = ANY($2::text[])`,
+              [userPhone, normNames]
+            );
+            const stillUsedNames = new Set(remRows.map(r => r.n));
+            for (const n of names) {
+              if (!stillUsedNames.has(n.toLowerCase())) tombstones.add(n);
+            }
+          } else {
+            names.forEach(n => tombstones.add(n));
+          }
+        }
+        if (tombstones.size === 0) {
+          idStrs.forEach(id => tombstones.add(id));
+        }
+        for (const t of tombstones) {
+          if (!t) continue;
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
              VALUES ($1, 'product', $2, $3)
@@ -6285,6 +6728,7 @@ const server = http.createServer(async (req, res) => {
 
       if (receiptNo) {
         await withTransaction(async (client) => {
+          await acquireVoucherSyncLock(client, userPhone);
           await client.query(`DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = $2`, [userPhone, receiptNo]);
           await client.query(`DELETE FROM cloud_vouchers WHERE user_phone = $1 AND receipt_no = $2`, [userPhone, receiptNo]);
           await client.query(
@@ -6310,27 +6754,52 @@ const server = http.createServer(async (req, res) => {
       }
       const userPhone = auth.tenantPhone;
       const {
-        products, vouchers, voucherItems, customers, groups, units,
+        products, vouchers, voucherItems, deletedVouchers, customers, groups, units,
         payments, suppliers, expenseCategories, expenses, stockAdjustments
       } = body;
 
       await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, userPhone);
         const now = Date.now();
 
-        // 1. Mirror vouchers first so voucher_items deltas match restored/mirrored history
-        if (Array.isArray(vouchers)) {
-          for (const v of vouchers) {
-            await upsertVoucherAndItems(client, userPhone, v, null);
+        // 0. Remove explicitly deleted vouchers if included by client mirror payload
+        if (Array.isArray(deletedVouchers) && deletedVouchers.length > 0) {
+          const delReceiptNos = [...new Set(deletedVouchers.map(r => String(r || '').trim()).filter(Boolean))];
+          if (delReceiptNos.length > 0) {
+            await client.query(
+              `DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
+              [userPhone, delReceiptNos]
+            );
+            await client.query(
+              `DELETE FROM cloud_vouchers WHERE user_phone = $1 AND receipt_no = ANY($2::text[])`,
+              [userPhone, delReceiptNos]
+            );
           }
         }
 
-        // 2. Mirror voucher items (MERGE without wiping items from other devices)
+        // 1. Mirror vouchers first so voucher_items deltas match restored/mirrored history
+        const mirroredVoucherIds = [];
+        if (Array.isArray(vouchers)) {
+          for (const v of vouchers) {
+            const rNo = v && (v.receiptNo || v.receipt_no);
+            if (rNo) mirroredVoucherIds.push(String(rNo));
+            const embeddedItems = (!Array.isArray(voucherItems) && Array.isArray(v?.items)) ? v.items : null;
+            await upsertVoucherAndItems(client, userPhone, v, embeddedItems);
+          }
+        }
+
+        // 2. Mirror voucher items (MERGE across other devices, while clearing stale items for every mirrored or edited voucher)
         if (Array.isArray(voucherItems)) {
-          const incomingIds = [...new Set(voucherItems.map(it => it.voucherId || it.voucher_id).filter(Boolean))];
-          if (incomingIds.length > 0) {
+          const incomingIds = new Set(mirroredVoucherIds);
+          for (const it of voucherItems) {
+            const vId = it.voucherId || it.voucher_id;
+            if (vId) incomingIds.add(String(vId));
+          }
+          const idsToReplace = Array.from(incomingIds);
+          if (idsToReplace.length > 0) {
             await client.query(
               `DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
-              [userPhone, incomingIds]
+              [userPhone, idsToReplace]
             );
           }
           for (const it of voucherItems) {
@@ -6341,11 +6810,12 @@ const server = http.createServer(async (req, res) => {
             const factor = Math.max(1, parseInt(rawFactor, 10) || 1);
             await client.query(
               `INSERT INTO cloud_voucher_items (
-                user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+                user_phone, voucher_id, product_key, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
               [
                 userPhone,
-                vId,
+                String(vId),
+                String(it.productKey || it.product_key || '').trim(),
                 Number(it.productId !== undefined ? it.productId : it.product_id) || 0,
                 it.productName || it.product_name || '',
                 Number(it.quantity) || 1,
@@ -6357,6 +6827,17 @@ const server = http.createServer(async (req, res) => {
             );
           }
         }
+
+        // Remove any orphaned voucher_items whose parent voucher no longer exists for this tenant
+        await client.query(
+          `DELETE FROM cloud_voucher_items vi
+           WHERE vi.user_phone = $1
+             AND NOT EXISTS (
+               SELECT 1 FROM cloud_vouchers v
+               WHERE v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
+             )`,
+          [userPhone]
+        );
 
         // 3. Mirror products (exact snapshot replacement with back-computed initial_quantity so stocks match 100%)
         let previousMirrorImages = [];
@@ -6370,18 +6851,24 @@ const server = http.createServer(async (req, res) => {
 
           const mirroredProducts = [];
           const seenKeys = new Set();
+          const seenBatchKeys = new Set();
+          const prodByKeyMap = {};
           const prodByIdMap = {};
           const prodByNameMap = {};
 
           for (const p of products) {
             const pId = p.id !== undefined && p.id !== null && Number(p.id) > 0 ? Number(p.id) : null;
+            const pKey = String(p.productKey || p.product_key || '').trim();
             const pName = (p.name || '').trim();
             if (!pName) continue;
-            const normName = pName.toLowerCase();
-            let k = pId ? String(pId) : normName;
+            const normName = normalizeProductNameKey(pName);
+            const batchKey = pKey || normName;
+            if (seenBatchKeys.has(batchKey)) continue;
+            seenBatchKeys.add(batchKey);
+
+            let k = pKey || (pId ? String(pId) : `prd_${crypto.randomUUID()}`);
             if (seenKeys.has(k)) {
-              k = `${k}_${normName}`;
-              if (seenKeys.has(k)) continue;
+              k = `prd_${crypto.randomUUID()}`;
             }
             seenKeys.add(k);
 
@@ -6406,13 +6893,15 @@ const server = http.createServer(async (req, res) => {
               unitPrices: normalizeUnitPrices(p.unitPrices !== undefined ? p.unitPrices : p.unit_prices)
             };
             mirroredProducts.push(entry);
-            if (pId) prodByIdMap[String(pId)] = entry;
-            prodByNameMap[normName] = entry;
+            prodByKeyMap[k] = entry;
+            if (pId && !prodByIdMap[String(pId)]) prodByIdMap[String(pId)] = entry;
+            if (!prodByNameMap[normName]) prodByNameMap[normName] = [];
+            prodByNameMap[normName].push(entry);
           }
 
-          // Compute completed voucher deltas once in O(N) using the exact same matching order as recalculateUserProductStock
+          // Compute completed voucher deltas once in O(N) using the exact same product_key-first matching order as recalculateUserProductStock
           const { rows: allVItems } = await client.query(
-            `SELECT vi.product_id, vi.product_name, vi.quantity,
+            `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
                     COALESCE(vi.conversion_factor, 1) AS conversion_factor,
                     COALESCE(v.is_completed, TRUE) AS is_completed,
                     COALESCE(v.is_purchase, FALSE) AS is_purchase
@@ -6429,11 +6918,21 @@ const server = http.createServer(async (req, res) => {
             if (!it.is_completed) continue;
             const factor = Math.max(1, Number(it.conversion_factor) || 1);
             const q = (Number(it.quantity) || 1) * factor;
+            const itPkey = String(it.product_key || '').trim();
             const itPid = it.product_id !== null && it.product_id !== undefined && Number(it.product_id) > 0
               ? String(it.product_id)
               : null;
-            const itPname = it.product_name ? String(it.product_name).trim().toLowerCase() : null;
-            const canonical = (itPid && prodByIdMap[itPid]) || (itPname && prodByNameMap[itPname]);
+            const itPname = it.product_name ? normalizeProductNameKey(it.product_name) : null;
+            let canonical = (itPkey && prodByKeyMap[itPkey]) || null;
+            if (!canonical && itPname && prodByNameMap[itPname]) {
+              const candidates = prodByNameMap[itPname];
+              canonical = candidates.length === 1
+                ? candidates[0]
+                : ((itPid && candidates.find(c => String(c.pId) === itPid)) || candidates[0]);
+            }
+            if (!canonical && !itPname && itPid && prodByIdMap[itPid]) {
+              canonical = prodByIdMap[itPid];
+            }
             if (canonical) {
               if (it.is_purchase) {
                 purchasedByKey[canonical.productKey] = (purchasedByKey[canonical.productKey] || 0) + q;
@@ -6639,11 +7138,12 @@ const server = http.createServer(async (req, res) => {
           for (const sa of stockAdjustments) {
             await client.query(
               `INSERT INTO cloud_stock_adjustments (
-                user_phone, product_id, product_name, adjustment_type, reason_title,
+                user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
                 description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
               [
                 userPhone,
+                String(sa.productKey || sa.product_key || '').trim(),
                 Number(sa.productId) || 0,
                 sa.productName || '',
                 sa.adjustmentType || 'STOCK_OUT',
@@ -7178,26 +7678,30 @@ const server = http.createServer(async (req, res) => {
         await withTransaction(async (client) => {
           const now = Date.now();
           for (const sa of stockAdjustments) {
+            const pKey = String(sa.productKey || sa.product_key || '').trim();
             const pName = String(sa.productName || '').trim();
             const adjType = String(sa.adjustmentType || 'STOCK_OUT').trim();
             const qty = Number(sa.quantity) || 0;
             const ts = Number(sa.timestamp) || now;
-            if (!pName || qty <= 0) continue;
+            if ((!pKey && !pName) || qty <= 0) continue;
 
             const existing = await client.query(
               `SELECT id FROM cloud_stock_adjustments
-               WHERE user_phone = $1 AND timestamp = $2 AND LOWER(TRIM(product_name)) = LOWER(TRIM($3)) AND adjustment_type = $4 AND quantity = $5
+               WHERE user_phone = $1 AND timestamp = $2
+                 AND (($3 <> '' AND product_key = $3) OR LOWER(TRIM(product_name)) = LOWER(TRIM($4)))
+                 AND adjustment_type = $5 AND quantity = $6
                LIMIT 1`,
-              [userPhone, ts, pName, adjType, qty]
+              [userPhone, ts, pKey, pName, adjType, qty]
             );
             if (existing.rows.length === 0) {
               await client.query(
                 `INSERT INTO cloud_stock_adjustments (
-                  user_phone, product_id, product_name, adjustment_type, reason_title,
+                  user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
                   description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
                 [
                   userPhone,
+                  pKey,
                   Number(sa.productId) || 0,
                   pName,
                   adjType,
@@ -7299,6 +7803,8 @@ const server = http.createServer(async (req, res) => {
       const userItems = itemsRes.rows.map(it => ({
         voucherId: it.voucher_id,
         voucher_id: it.voucher_id,
+        productKey: it.product_key || '',
+        product_key: it.product_key || '',
         productId: Number(it.product_id) || 0,
         product_id: Number(it.product_id) || 0,
         productName: it.product_name || '',
@@ -7364,6 +7870,8 @@ const server = http.createServer(async (req, res) => {
         }));
 
       const userStockAdjustments = stockAdjRes.rows.map(sa => ({
+        productKey: sa.product_key || '',
+        product_key: sa.product_key || '',
         productId: Number(sa.product_id) || 0,
         productName: sa.product_name || '',
         adjustmentType: sa.adjustment_type || 'STOCK_OUT',
@@ -7444,6 +7952,16 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { success: false, message: 'Endpoint not found' });
 
   } catch (err) {
+    if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+      if (!res.headersSent) {
+        return sendJson(res, err.statusCode, {
+          success: false,
+          message: err.clientMessage || 'Invalid request'
+        });
+      }
+      try { res.end(); } catch (_) {}
+      return;
+    }
     console.error('[Server Error]', err && err.stack ? err.stack : err);
     if (!res.headersSent) {
       return sendJson(res, 500, { success: false, message: 'Server error occurred' });
