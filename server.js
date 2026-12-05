@@ -34,6 +34,24 @@ const { Pool, types } = require('pg');
 // Parse PostgreSQL BIGINT (OID 20) as JavaScript Number so timestamps and IDs remain numeric
 types.setTypeParser(20, (val) => (val === null ? null : Number(val)));
 
+function redactSensitiveText(input) {
+  let text = String(input === undefined || input === null ? '' : input);
+  if (!text) return '';
+  text = text.replace(/(https?:\/\/api\.telegram\.org\/)bot[0-9]+:[A-Za-z0-9_-]+/gi, '$1bot[REDACTED]');
+  text = text.replace(/\bbot[0-9]{5,}:[A-Za-z0-9_-]+/gi, 'bot[REDACTED]');
+  text = text.replace(/\b(postgres(?:ql)?:\/\/)[^:\s/@]+:[^@\s]+@/gi, '$1[REDACTED]@');
+  text = text.replace(/\bscrypt\$[a-f0-9]+\$[a-f0-9]+/gi, 'scrypt$[REDACTED]');
+  text = text.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]');
+  text = text.replace(/("(?:password|password_hash|oldPassword|newPassword|telegramBotToken|authToken|token)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"');
+  return text;
+}
+
+function formatSafeError(err) {
+  if (!err) return 'Unknown error';
+  const raw = err.stack ? err.stack : (err.message ? err.message : String(err));
+  return redactSensitiveText(raw);
+}
+
 // Load optional .env file from the same directory without external dependencies
 function loadEnvFile() {
   const envPath = path.join(__dirname, '.env');
@@ -55,7 +73,7 @@ function loadEnvFile() {
       }
     }
   } catch (err) {
-    console.warn(`[ENV] Failed to read .env file: ${err.message}`);
+    console.warn(`[ENV] Failed to read .env file: ${redactSensitiveText(err.message)}`);
   }
 }
 
@@ -75,7 +93,7 @@ try {
   fs.mkdirSync(PRODUCT_IMAGE_DIR, { recursive: true });
   fs.mkdirSync(APK_DOWNLOAD_DIR, { recursive: true });
 } catch (err) {
-  console.error(`[STORAGE DIR] Failed to create storage directory:`, err.message);
+  console.error(`[STORAGE DIR] Failed to create storage directory:`, redactSensitiveText(err.message));
 }
 const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -205,9 +223,10 @@ function pruneAuthRateMap(now = Date.now()) {
   }
 }
 
-setInterval(() => {
+const ratePruneTimer = setInterval(() => {
   pruneAuthRateMap(Date.now());
-}, 5 * 60 * 1000).unref();
+}, 5 * 60 * 1000);
+ratePruneTimer.unref();
 
 function checkRateLimit(bucketKey, maxAttempts = 10, windowMs = 10 * 60 * 1000) {
   const now = Date.now();
@@ -279,7 +298,7 @@ if (process.env.PGSSL === 'true') {
 const pool = new Pool(poolConfig);
 
 pool.on('error', (err) => {
-  console.error('[PG Pool Error]', err && err.stack ? err.stack : err);
+  console.error('[PG Pool Error]', formatSafeError(err));
 });
 
 async function withTransaction(fn) {
@@ -349,6 +368,7 @@ async function initDatabase() {
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_model TEXT NOT NULL DEFAULT '';`);
     await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS max_devices INTEGER NOT NULL DEFAULT 5;`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_users_admin_phone ON users (admin_phone);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_users_join_code ON users (TRIM(join_code)) WHERE join_code <> '';`);
     await client.query(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ('trial_enabled', 'true', $1)
        ON CONFLICT (key) DO NOTHING`,
@@ -380,6 +400,7 @@ async function initDatabase() {
       );
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_user_sessions_phone ON user_sessions (phone_no);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_user_sessions_exp ON user_sessions (expires_at);`);
 
     // Ensure admin_password (when configured via ADMIN_PASS) is stored as salted scrypt hash in app_settings
     const { rows: adminPassRows } = await client.query(`SELECT value FROM app_settings WHERE key = 'admin_password' LIMIT 1`);
@@ -549,6 +570,7 @@ async function initDatabase() {
       );
     `);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_expenses_user ON cloud_expenses (user_phone);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_expenses_user_ts ON cloud_expenses (user_phone, timestamp DESC);`);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cloud_stock_adjustments (
@@ -568,6 +590,7 @@ async function initDatabase() {
     `);
     await client.query(`ALTER TABLE cloud_stock_adjustments ADD COLUMN IF NOT EXISTS product_key TEXT NOT NULL DEFAULT '';`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_stock_adj_user ON cloud_stock_adjustments (user_phone);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_stock_adj_user_ts ON cloud_stock_adjustments (user_phone, timestamp DESC);`);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cloud_deleted_entities (
@@ -613,7 +636,7 @@ async function initDatabase() {
           [`${folder}/${cleanId}`, buildProductImageUrl(row.user_phone, cleanId), row.image_id]
         );
       } catch (migErr) {
-        console.warn(`[IMG MIGRATE] Failed to move ${cleanId} to disk:`, migErr.message);
+        console.warn(`[IMG MIGRATE] Failed to move ${cleanId} to disk:`, redactSensitiveText(migErr.message));
       }
     }
 
@@ -637,7 +660,7 @@ async function initDatabase() {
           [`${folder}/${cleanId}`, buildProductImageUrl(row.user_phone, cleanId), row.image_id]
         );
       } catch (flatErr) {
-        console.warn(`[IMG FOLDER MIGRATE] Skip ${cleanId}:`, flatErr.message);
+        console.warn(`[IMG FOLDER MIGRATE] Skip ${cleanId}:`, redactSensitiveText(flatErr.message));
       }
     }
 
@@ -645,14 +668,21 @@ async function initDatabase() {
     const { rows: urlRows } = await client.query(
       `SELECT user_phone, product_key, image_uri FROM cloud_products WHERE image_uri IS NOT NULL AND image_uri <> ''`
     );
+    const urlUpdates = [];
     for (const r of urlRows) {
       const normalized = normalizeStoredImageUrl(r.image_uri, r.user_phone);
       if (normalized && normalized !== r.image_uri) {
-        await client.query(
-          `UPDATE cloud_products SET image_uri = $1 WHERE user_phone = $2 AND product_key = $3`,
-          [normalized, r.user_phone, r.product_key]
-        );
+        urlUpdates.push([r.user_phone, r.product_key, normalized]);
       }
+    }
+    if (urlUpdates.length > 0) {
+      await client.query(
+        `UPDATE cloud_products AS cp
+         SET image_uri = u.image_uri
+         FROM unnest($1::text[], $2::text[], $3::text[]) AS u(user_phone, product_key, image_uri)
+         WHERE cp.user_phone = u.user_phone AND cp.product_key = u.product_key`,
+        [urlUpdates.map(u => u[0]), urlUpdates.map(u => u[1]), urlUpdates.map(u => u[2])]
+      );
     }
   });
 
@@ -742,14 +772,22 @@ async function deduplicateUserCloudProducts(dbClient, userPhone) {
       keepersByName.set(norm, keepers);
     }
   }
-  for (const pair of duplicatePairs) {
+  if (duplicatePairs.length > 0) {
+    const dupKeys = duplicatePairs.map(p => p.dupKey);
+    const keeperKeys = duplicatePairs.map(p => p.keeperKey);
     await dbClient.query(
-      `UPDATE cloud_voucher_items SET product_key = $1 WHERE user_phone = $2 AND product_key = $3`,
-      [pair.keeperKey, userPhone, pair.dupKey]
+      `UPDATE cloud_voucher_items AS vi
+       SET product_key = m.keeper_key
+       FROM unnest($2::text[], $3::text[]) AS m(dup_key, keeper_key)
+       WHERE vi.user_phone = $1 AND vi.product_key = m.dup_key`,
+      [userPhone, dupKeys, keeperKeys]
     );
     await dbClient.query(
-      `UPDATE cloud_stock_adjustments SET product_key = $1 WHERE user_phone = $2 AND product_key = $3`,
-      [pair.keeperKey, userPhone, pair.dupKey]
+      `UPDATE cloud_stock_adjustments AS sa
+       SET product_key = m.keeper_key
+       FROM unnest($2::text[], $3::text[]) AS m(dup_key, keeper_key)
+       WHERE sa.user_phone = $1 AND sa.product_key = m.dup_key`,
+      [userPhone, dupKeys, keeperKeys]
     );
   }
   const allToDelete = [...blankKeys, ...duplicatePairs.map(p => p.dupKey)];
@@ -855,6 +893,8 @@ async function recalculateUserProductStock(dbClient, userPhone) {
     }
   }
 
+  const keysToUpdate = [];
+  const qtysToUpdate = [];
   for (const p of products) {
     const sold = salesQtyMap[p.product_key] || 0;
     const purchased = purchaseQtyMap[p.product_key] || 0;
@@ -862,13 +902,18 @@ async function recalculateUserProductStock(dbClient, userPhone) {
     const finalStock = Math.max(0, baseline + purchased - sold);
 
     if (finalStock !== Number(p.quantity)) {
-      await dbClient.query(
-        `UPDATE cloud_products
-         SET quantity = $1
-         WHERE user_phone = $2 AND product_key = $3`,
-        [finalStock, userPhone, p.product_key]
-      );
+      keysToUpdate.push(p.product_key);
+      qtysToUpdate.push(Math.trunc(finalStock));
     }
+  }
+  if (keysToUpdate.length > 0) {
+    await dbClient.query(
+      `UPDATE cloud_products AS cp
+       SET quantity = v.qty
+       FROM unnest($2::text[], $3::integer[]) AS v(product_key, qty)
+       WHERE cp.user_phone = $1 AND cp.product_key = v.product_key`,
+      [userPhone, keysToUpdate, qtysToUpdate]
+    );
   }
 }
 
@@ -877,21 +922,53 @@ async function getProductTransactionDeltas(dbClient, userPhone, productId, produ
   const pId = productId !== undefined && productId !== null && Number(productId) > 0 ? String(productId) : null;
   const pName = productName ? normalizeProductNameKey(productName) : null;
 
-  const { rows: items } = await dbClient.query(
-    `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
-            COALESCE(vi.conversion_factor, 1) AS conversion_factor,
-            COALESCE(v.is_completed, TRUE) AS is_completed,
-            COALESCE(v.is_purchase, FALSE) AS is_purchase
-     FROM cloud_voucher_items vi
-     LEFT JOIN cloud_vouchers v
-       ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
-     WHERE vi.user_phone = $1`,
-    [userPhone]
-  );
+  const [productsRes, itemsRes, deletedRes] = await Promise.all([
+    dbClient.query(
+      `SELECT product_key, product_id, name FROM cloud_products WHERE user_phone = $1`,
+      [userPhone]
+    ),
+    dbClient.query(
+      `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
+              COALESCE(vi.conversion_factor, 1) AS conversion_factor,
+              COALESCE(v.is_completed, TRUE) AS is_completed,
+              COALESCE(v.is_purchase, FALSE) AS is_purchase
+       FROM cloud_voucher_items vi
+       LEFT JOIN cloud_vouchers v
+         ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
+       WHERE vi.user_phone = $1`,
+      [userPhone]
+    ),
+    dbClient.query(
+      `SELECT entity_key FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'product'`,
+      [userPhone]
+    )
+  ]);
 
+  const targetKey = pKey || `__target_${pId || ''}_${pName || ''}`;
+  const productByKey = {};
+  const productById = {};
+  const productsByName = {};
+  const allProducts = [...productsRes.rows];
+  if (!allProducts.some(p => (pKey && p.product_key === pKey) || (!pKey && pName && normalizeProductNameKey(p.name) === pName))) {
+    allProducts.push({ product_key: targetKey, product_id: pId ? Number(pId) : null, name: productName || '' });
+  }
+  for (const p of allProducts) {
+    if (p.product_key) productByKey[p.product_key] = p;
+    const norm = normalizeProductNameKey(p.name);
+    if (norm) {
+      if (!productsByName[norm]) productsByName[norm] = [];
+      productsByName[norm].push(p);
+    }
+    if (p.product_id !== null && p.product_id !== undefined) {
+      const pidStr = String(p.product_id);
+      if (!productById[pidStr]) productById[pidStr] = p;
+    }
+  }
+
+  const deletedKeys = new Set(deletedRes.rows.map(r => normalizeProductNameKey(r.entity_key)).filter(Boolean));
   let soldSoFar = 0;
   let purchasedSoFar = 0;
-  for (const it of items) {
+  for (const it of itemsRes.rows) {
     if (!it.is_completed) continue;
     const itPkey = String(it.product_key || '').trim();
     const itPid = it.product_id !== null && it.product_id !== undefined && Number(it.product_id) > 0
@@ -899,15 +976,18 @@ async function getProductTransactionDeltas(dbClient, userPhone, productId, produ
       : null;
     const itPname = it.product_name ? normalizeProductNameKey(it.product_name) : null;
 
-    let matched = false;
-    if (pKey && itPkey) {
-      matched = (itPkey === pKey);
-    } else if (pName) {
-      matched = (itPname === pName || (!itPname && Boolean(pId && itPid === pId)));
-    } else if (pId) {
-      matched = (itPid === pId);
+    let canonical = (itPkey && productByKey[itPkey]) || null;
+    if (!canonical && itPname && productsByName[itPname]) {
+      const candidates = productsByName[itPname];
+      canonical = candidates.length === 1
+        ? candidates[0]
+        : ((itPid && candidates.find(c => String(c.product_id) === itPid)) || candidates[0]);
     }
-    if (matched) {
+    if (!canonical && !itPname && itPid && productById[itPid] && !deletedKeys.has(itPid)) {
+      canonical = productById[itPid];
+    }
+
+    if (canonical && canonical.product_key === (pKey ? (productByKey[pKey] ? pKey : targetKey) : targetKey)) {
       const factor = Math.max(1, Number(it.conversion_factor) || 1);
       const q = (Number(it.quantity) || 1) * factor;
       if (it.is_purchase) purchasedSoFar += q;
@@ -932,7 +1012,7 @@ async function resolveTenantPhone(dbClient, phone) {
       `SELECT phone_no, status FROM users WHERE phone_no = $1 LIMIT 1`,
       [u.admin_phone]
     );
-    if (!adminRows[0] || adminRows[0].status === 'off') return null;
+    if (!adminRows[0] || adminRows[0].status === 'off' || adminRows[0].status === 'expired') return null;
     return u.phone_no;
   }
   if (role === 'CASHIER') {
@@ -949,16 +1029,17 @@ async function resolveTenantPhone(dbClient, phone) {
         `SELECT phone_no, status FROM users WHERE phone_no = $1 LIMIT 1`,
         [parent.admin_phone]
       );
-      if (!rootRows[0] || rootRows[0].status === 'off') return null;
+      if (!rootRows[0] || rootRows[0].status === 'off' || rootRows[0].status === 'expired') return null;
     }
     return u.admin_phone;
   }
+  if (u.status === 'off' || u.status === 'expired') return null;
   return u.phone_no;
 }
 
 async function getAccountHierarchySnapshot(dbClient = pool) {
   const { rows: allUsers } = await dbClient.query(
-    `SELECT phone_no, username, business_name, role, admin_phone, status FROM users`
+    `SELECT phone_no, username, business_name, role, admin_phone, status, devices, device_id FROM users`
   );
   const userByPhone = new Map();
   for (const u of allUsers) {
@@ -1117,7 +1198,7 @@ function cleanupOldBackups() {
       }
     }
   } catch (err) {
-    console.warn('[CLEANUP] Failed to cleanup old backups:', err.message);
+    console.warn('[CLEANUP] Failed to cleanup old backups:', redactSensitiveText(err.message));
   }
 }
 
@@ -1237,7 +1318,7 @@ async function sendBackupToTelegram(botToken, chatId, customCaption = '', existi
       fs.writeFileSync(filePath, gzBuf);
       cleanupOldBackups();
     } catch (err) {
-      console.warn('[BACKUP SAVE/CLEANUP ERROR]', err.message);
+      console.warn('[BACKUP SAVE/CLEANUP ERROR]', redactSensitiveText(err.message));
     }
   }
 
@@ -1270,29 +1351,34 @@ async function sendBackupToTelegram(botToken, chatId, customCaption = '', existi
     const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, fetchOptions);
     const tgData = await tgRes.json().catch(() => ({}));
     if (!tgRes.ok || !tgData.ok) {
-      const err = new Error(tgData.description || `Telegram API error (${tgRes.status})`);
+      const err = new Error(redactSensitiveText(tgData.description || `Telegram API error (${tgRes.status})`));
       err.backupFileName = filename;
       throw err;
     }
     return { ok: true, filename, filePath };
   } catch (err) {
-    if (!err.backupFileName) {
-      err.backupFileName = filename;
-    }
-    throw err;
+    const safeErr = new Error(redactSensitiveText(err?.message || 'Telegram request failed'));
+    safeErr.code = err?.code;
+    safeErr.backupFileName = err?.backupFileName || filename;
+    throw safeErr;
   }
 }
 
 async function evaluateUserAccess(dbClient, u, clientDeviceId, phoneModel = '', isLoginEvent = false) {
   const now = Date.now();
   const maxDevices = getEffectiveMaxDevices(u);
-  let devices = Array.isArray(u.devices) ? [...u.devices] : [];
+  let devices = Array.from(new Set(
+    (Array.isArray(u.devices) ? u.devices : [])
+      .map(d => String(d || '').trim())
+      .filter(Boolean)
+  ));
   if (devices.length === 0 && u.device_id) {
-    devices.push(u.device_id);
+    const fallbackDev = String(u.device_id).trim();
+    if (fallbackDev) devices.push(fallbackDev);
   }
   const cleanModel = String(phoneModel || '').trim().slice(0, 80);
   let deviceDetails = normalizeDeviceDetails(u.device_details, devices, u.device_id, Number(u.last_login_at) || Number(u.created_at) || now);
-  let metadataDirty = false;
+  let metadataDirty = Array.isArray(u.devices) && devices.length !== u.devices.length;
 
   const existingDevIndex = clientDeviceId ? devices.indexOf(clientDeviceId) : -1;
   if (clientDeviceId && (existingDevIndex === -1 ? devices.length >= maxDevices : existingDevIndex >= maxDevices)) {
@@ -1678,7 +1764,7 @@ async function deleteUnusedProductImageFile(dbClient, rawUriOrId, userPhone = ''
     }
     return true;
   } catch (err) {
-    console.warn(`[IMG CLEANUP] Skip cleanup for ${fileId}:`, err.message);
+    console.warn(`[IMG CLEANUP] Skip cleanup for ${fileId}:`, redactSensitiveText(err.message));
     return false;
   }
 }
@@ -1784,15 +1870,69 @@ async function acquireVoucherSyncLock(dbClient, userPhone) {
   );
 }
 
+async function resetCloudSerialSequences(dbClient) {
+  const tables = ['cloud_voucher_items', 'cloud_expenses', 'cloud_stock_adjustments'];
+  for (const tbl of tables) {
+    await dbClient.query(
+      `SELECT setval(
+         pg_get_serial_sequence($1, 'id'),
+         COALESCE((SELECT MAX(id) FROM ${tbl}), 1),
+         EXISTS (SELECT 1 FROM ${tbl})
+       )`,
+      [tbl]
+    );
+  }
+}
+
+async function insertVoucherItemsBatch(dbClient, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const userPhones = [];
+  const voucherIds = [];
+  const productIds = [];
+  const productNames = [];
+  const quantities = [];
+  const purchasePrices = [];
+  const sellingPrices = [];
+  const unitNames = [];
+  const conversionFactors = [];
+  const productKeys = [];
+
+  for (const r of rows) {
+    if (!r.userPhone || !r.voucherId) continue;
+    userPhones.push(String(r.userPhone));
+    voucherIds.push(String(r.voucherId));
+    productIds.push(Math.trunc(Number(r.productId) || 0));
+    productNames.push(String(r.productName || ''));
+    quantities.push(Math.trunc(Number(r.quantity) || 1));
+    purchasePrices.push(Number(r.purchasePrice) || 0);
+    sellingPrices.push(Number(r.sellingPrice) || 0);
+    unitNames.push(String(r.unitName || '').trim());
+    conversionFactors.push(Math.max(1, parseInt(r.conversionFactor, 10) || 1));
+    productKeys.push(String(r.productKey || '').trim());
+  }
+
+  if (voucherIds.length === 0) return;
+  await dbClient.query(
+    `INSERT INTO cloud_voucher_items (
+       user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor, product_key
+     )
+     SELECT t.user_phone, t.voucher_id, t.product_id, t.product_name, t.quantity, t.purchase_price, t.selling_price, t.unit_name, t.conversion_factor, t.product_key
+     FROM unnest(
+       $1::text[], $2::text[], $3::bigint[], $4::text[], $5::integer[], $6::double precision[], $7::double precision[], $8::text[], $9::integer[], $10::text[]
+     ) AS t(user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor, product_key)`,
+    [userPhones, voucherIds, productIds, productNames, quantities, purchasePrices, sellingPrices, unitNames, conversionFactors, productKeys]
+  );
+}
+
 async function upsertVoucherAndItems(client, userPhone, v, items) {
   const rNo = v.receiptNo || v.receipt_no;
   if (!rNo) return false;
   await acquireVoucherSyncLock(client, userPhone);
 
-  const ts = Number(v.timestamp) || Date.now();
+  const ts = Math.trunc(Number(v.timestamp) || Date.now());
   const cashier = v.cashierName || v.cashier_name || 'Cashier';
   const totalAmount = Number(v.totalAmount !== undefined ? v.totalAmount : v.total_amount) || 0;
-  const totalItems = Number(v.totalItems !== undefined ? v.totalItems : v.total_items) || 0;
+  const totalItems = Math.trunc(Number(v.totalItems !== undefined ? v.totalItems : v.total_items) || 0);
   const customerName = v.customerName || v.customer_name || 'Not Register';
   const paymentMethod = v.paymentMethod || v.payment_method || 'CASH';
   const isCompleted = (v.isCompleted === undefined && v.is_completed === undefined)
@@ -1839,31 +1979,89 @@ async function upsertVoucherAndItems(client, userPhone, v, items) {
       `DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = $2`,
       [userPhone, rNo]
     );
-    for (const it of items) {
-      const uName = String(it.unitName !== undefined ? it.unitName : (it.unit_name || '')).trim();
-      const rawFactor = it.conversionFactor !== undefined ? it.conversionFactor : it.conversion_factor;
-      const factor = Math.max(1, parseInt(rawFactor, 10) || 1);
-      const pKey = String(it.productKey !== undefined ? it.productKey : (it.product_key || '')).trim();
-      await client.query(
-        `INSERT INTO cloud_voucher_items (
-          user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor, product_key
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [
+    if (items.length > 0) {
+      await insertVoucherItemsBatch(
+        client,
+        items.map((it) => ({
           userPhone,
-          rNo,
-          Number(it.productId !== undefined ? it.productId : it.product_id) || 0,
-          it.productName || it.product_name || '',
-          Number(it.quantity) || 1,
-          Number(it.purchasePrice !== undefined ? it.purchasePrice : it.purchase_price) || 0,
-          Number(it.sellingPrice !== undefined ? it.sellingPrice : it.selling_price) || 0,
-          uName,
-          factor,
-          pKey
-        ]
+          voucherId: rNo,
+          productId: it.productId !== undefined ? it.productId : it.product_id,
+          productName: it.productName || it.product_name || '',
+          quantity: it.quantity,
+          purchasePrice: it.purchasePrice !== undefined ? it.purchasePrice : it.purchase_price,
+          sellingPrice: it.sellingPrice !== undefined ? it.sellingPrice : it.selling_price,
+          unitName: it.unitName !== undefined ? it.unitName : (it.unit_name || ''),
+          conversionFactor: it.conversionFactor !== undefined ? it.conversionFactor : it.conversion_factor,
+          productKey: it.productKey !== undefined ? it.productKey : (it.product_key || '')
+        }))
       );
     }
   }
   return true;
+}
+
+async function upsertVouchersBatch(dbClient, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const dedupedMap = new Map();
+  for (const r of rows) {
+    if (!r || !r.userPhone || !r.receiptNo) continue;
+    dedupedMap.set(`${r.userPhone}\0${r.receiptNo}`, r);
+  }
+  const uniqueRows = Array.from(dedupedMap.values());
+  if (uniqueRows.length === 0) return;
+
+  await dbClient.query(
+    `INSERT INTO cloud_vouchers (
+      user_phone, receipt_no, timestamp, cashier_name, total_amount, total_items,
+      customer_name, payment_method, is_completed, is_purchase, paid_amount,
+      change_amount, balance_amount, discount, fee, note
+    )
+    SELECT t.user_phone, t.receipt_no, t.timestamp, t.cashier_name, t.total_amount, t.total_items,
+           t.customer_name, t.payment_method, t.is_completed, t.is_purchase, t.paid_amount,
+           t.change_amount, t.balance_amount, t.discount, t.fee, t.note
+    FROM unnest(
+      $1::text[], $2::text[], $3::bigint[], $4::text[], $5::double precision[], $6::integer[],
+      $7::text[], $8::text[], $9::boolean[], $10::boolean[], $11::double precision[],
+      $12::double precision[], $13::double precision[], $14::double precision[], $15::double precision[], $16::text[]
+    ) AS t(
+      user_phone, receipt_no, timestamp, cashier_name, total_amount, total_items,
+      customer_name, payment_method, is_completed, is_purchase, paid_amount,
+      change_amount, balance_amount, discount, fee, note
+    )
+    ON CONFLICT (user_phone, receipt_no) DO UPDATE SET
+      timestamp = EXCLUDED.timestamp,
+      cashier_name = EXCLUDED.cashier_name,
+      total_amount = EXCLUDED.total_amount,
+      total_items = EXCLUDED.total_items,
+      customer_name = EXCLUDED.customer_name,
+      payment_method = EXCLUDED.payment_method,
+      is_completed = EXCLUDED.is_completed,
+      is_purchase = EXCLUDED.is_purchase,
+      paid_amount = EXCLUDED.paid_amount,
+      change_amount = EXCLUDED.change_amount,
+      balance_amount = EXCLUDED.balance_amount,
+      discount = EXCLUDED.discount,
+      fee = EXCLUDED.fee,
+      note = EXCLUDED.note`,
+    [
+      uniqueRows.map(r => String(r.userPhone)),
+      uniqueRows.map(r => String(r.receiptNo)),
+      uniqueRows.map(r => Math.trunc(Number(r.timestamp) || Date.now())),
+      uniqueRows.map(r => String(r.cashierName || '')),
+      uniqueRows.map(r => Number(r.totalAmount) || 0),
+      uniqueRows.map(r => Math.trunc(Number(r.totalItems) || 0)),
+      uniqueRows.map(r => String(r.customerName || 'Not Register')),
+      uniqueRows.map(r => String(r.paymentMethod || 'CASH')),
+      uniqueRows.map(r => Boolean(r.isCompleted)),
+      uniqueRows.map(r => Boolean(r.isPurchase)),
+      uniqueRows.map(r => Number(r.paidAmount) || 0),
+      uniqueRows.map(r => Number(r.changeAmount) || 0),
+      uniqueRows.map(r => Number(r.balanceAmount) || 0),
+      uniqueRows.map(r => Number(r.discount) || 0),
+      uniqueRows.map(r => Number(r.fee) || 0),
+      uniqueRows.map(r => String(r.note || ''))
+    ]
+  );
 }
 
 // Allowlist-based CORS headers (never emit wildcard Access-Control-Allow-Origin: * on authenticated routes)
@@ -1898,6 +2096,7 @@ function buildCorsHeaders(req, contentType = 'application/json') {
   const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-Id',
+    'Access-Control-Expose-Headers': 'Retry-After',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
     'Content-Type': contentType
@@ -1913,12 +2112,81 @@ const DEFAULT_JSON_HEADERS = {
   'Content-Type': 'application/json'
 };
 
-function sendJson(res, statusCode, data) {
-  res.writeHead(statusCode, res._corsHeaders || DEFAULT_JSON_HEADERS);
+function sendJson(res, statusCode, data, extraHeaders = null) {
+  if (!res || res.writableEnded) return;
+  const baseHeaders = res._corsHeaders || DEFAULT_JSON_HEADERS;
+  const headers = extraHeaders ? { ...baseHeaders, ...extraHeaders } : baseHeaders;
+  res.writeHead(statusCode, headers);
   res.end(JSON.stringify(data));
 }
 
-function parseJsonBody(req, maxBytes = 64 * 1024 * 1024) {
+function sendRateLimitedJson(res, rateCheck, message, extraData = {}) {
+  const retryAfterSec = Math.max(1, Math.ceil(Number(rateCheck?.retrySec) || 60));
+  return sendJson(
+    res,
+    429,
+    { success: false, ...extraData, message },
+    { 'Retry-After': String(retryAfterSec) }
+  );
+}
+
+const BODY_LIMIT_AUTH_BYTES = 128 * 1024;
+const BODY_LIMIT_DEFAULT_BYTES = 1 * 1024 * 1024;
+const BODY_LIMIT_IMAGE_BYTES = 2 * 1024 * 1024;
+const BODY_LIMIT_SYNC_BATCH_BYTES = 16 * 1024 * 1024;
+const BODY_LIMIT_RESTORE_BYTES = 64 * 1024 * 1024;
+
+function getMaxBodyBytesForRoute(pathname) {
+  if (
+    pathname === '/api/admin/restore/all' ||
+    pathname === '/api/admin/restore/user' ||
+    pathname === '/api/sync/mirror'
+  ) {
+    return BODY_LIMIT_RESTORE_BYTES;
+  }
+  if (
+    pathname === '/api/admin/product/image' ||
+    pathname === '/api/sync/upload-product-image'
+  ) {
+    return BODY_LIMIT_IMAGE_BYTES;
+  }
+  if (
+    pathname === '/api/_gw' ||
+    pathname === '/api/sync/vouchers' ||
+    pathname === '/api/sync/products' ||
+    pathname === '/api/sync/customers' ||
+    pathname === '/api/sync/suppliers' ||
+    pathname === '/api/sync/expenses' ||
+    pathname === '/api/sync/stock-adjustments' ||
+    pathname === '/api/sync/groups' ||
+    pathname === '/api/sync/units' ||
+    pathname === '/api/sync/payments'
+  ) {
+    return BODY_LIMIT_SYNC_BATCH_BYTES;
+  }
+  if (
+    pathname === '/api/login' ||
+    pathname === '/api/register' ||
+    pathname === '/api/check-status' ||
+    pathname === '/api/check-phone' ||
+    pathname === '/api/change-password' ||
+    pathname === '/api/delete-user' ||
+    pathname === '/api/delete-account' ||
+    pathname === '/api/join-cashier' ||
+    pathname === '/api/join-manager' ||
+    pathname === '/api/toggle-manager-status' ||
+    pathname === '/api/remove-manager' ||
+    pathname === '/api/remove-cashier' ||
+    pathname === '/api/admin/login' ||
+    pathname === '/api/admin/setup-password' ||
+    pathname === '/api/admin/logout'
+  ) {
+    return BODY_LIMIT_AUTH_BYTES;
+  }
+  return BODY_LIMIT_DEFAULT_BYTES;
+}
+
+function parseJsonBody(req, maxBytes = req?._maxBodyBytes || BODY_LIMIT_DEFAULT_BYTES) {
   if (req && req._preparsedBody !== undefined) {
     return Promise.resolve(req._preparsedBody);
   }
@@ -1927,7 +2195,8 @@ function parseJsonBody(req, maxBytes = 64 * 1024 * 1024) {
     const sizeErr = new Error('Payload too large');
     sizeErr.statusCode = 413;
     sizeErr.clientMessage = 'Payload too large';
-    try { req.destroy(); } catch (_) {}
+    sizeErr.closeConnection = true;
+    try { req.pause(); } catch (_) {}
     return Promise.reject(sizeErr);
   }
   return new Promise((resolve, reject) => {
@@ -1942,7 +2211,8 @@ function parseJsonBody(req, maxBytes = 64 * 1024 * 1024) {
         const sizeErr = new Error('Payload too large');
         sizeErr.statusCode = 413;
         sizeErr.clientMessage = 'Payload too large';
-        try { req.destroy(); } catch (_) {}
+        sizeErr.closeConnection = true;
+        try { req.pause(); } catch (_) {}
         reject(sizeErr);
         return;
       }
@@ -1950,10 +2220,13 @@ function parseJsonBody(req, maxBytes = 64 * 1024 * 1024) {
     });
     req.on('end', () => {
       if (aborted) return;
+      if (req) req._bodySizeBytes = totalBytes;
       if (chunks.length === 0) return resolve({});
       try {
-        const body = Buffer.concat(chunks).toString('utf8');
-        resolve(body ? JSON.parse(body) : {});
+        const rawText = Buffer.concat(chunks).toString('utf8');
+        if (!rawText.trim()) return resolve({});
+        const parsed = JSON.parse(rawText);
+        resolve(parsed && typeof parsed === 'object' ? parsed : {});
       } catch (e) {
         e.statusCode = 400;
         e.clientMessage = 'Invalid JSON body';
@@ -2028,7 +2301,7 @@ async function createUserSession(phoneNo, deviceId = '', phoneModel = '', dbClie
   return { rawToken, expiresAt };
 }
 
-async function authenticateSyncOrUserRequest(req, res, claimedPhone) {
+async function authenticateSyncOrUserRequest(req, res, claimedPhone, { allowExpired = false } = {}) {
   const rawToken = extractBearerToken(req);
   const deviceHeader = String(req.headers['x-device-id'] || '').trim();
   if (!rawToken) {
@@ -2038,7 +2311,7 @@ async function authenticateSyncOrUserRequest(req, res, claimedPhone) {
   const tokenHash = hashToken(rawToken);
   const now = Date.now();
   const { rows } = await pool.query(
-    `SELECT s.*, u.role, u.status, u.admin_phone, u.expires_at AS user_expires_at, u.devices, u.max_devices
+    `SELECT s.*, u.role, u.status, u.admin_phone, u.created_at AS user_created_at, u.expires_at AS user_expires_at, u.devices, u.max_devices
      FROM user_sessions s
      JOIN users u ON u.phone_no = s.phone_no
      WHERE s.token_hash = $1 AND s.expires_at > $2
@@ -2065,7 +2338,11 @@ async function authenticateSyncOrUserRequest(req, res, claimedPhone) {
     return null;
   }
   const maxDevs = getEffectiveMaxDevices(sess);
-  const sessDevs = Array.isArray(sess.devices) ? sess.devices : [];
+  const sessDevs = Array.from(new Set(
+    (Array.isArray(sess.devices) ? sess.devices : [])
+      .map(d => String(d || '').trim())
+      .filter(Boolean)
+  ));
   const checkDevId = deviceHeader || sess.device_id || '';
   if (checkDevId && sessDevs.length > 0) {
     const devIdx = sessDevs.indexOf(checkDevId);
@@ -2078,7 +2355,55 @@ async function authenticateSyncOrUserRequest(req, res, claimedPhone) {
       return null;
     }
   }
-  const tenantPhone = await resolveTenantPhone(pool, sess.phone_no);
+
+  let effectiveExpiresAt = Number(sess.user_expires_at) || (Number(sess.user_created_at || now) + SEVEN_DAYS_MS);
+  const role = String(sess.role || 'ADMIN').trim().toUpperCase();
+  if ((role === 'CASHIER' || role === 'MANAGER') && sess.admin_phone) {
+    const { rows: parentRows } = await pool.query(
+      `SELECT phone_no, role, status, admin_phone, expires_at FROM users WHERE phone_no = $1 LIMIT 1`,
+      [sess.admin_phone]
+    );
+    const parent = parentRows[0];
+    if (!parent || parent.status !== 'on') {
+      const code = parent && parent.status === 'expired' ? 'account_expired' : 'account_inactive';
+      if (!allowExpired || code !== 'account_expired') {
+        sendJson(res, 403, { success: false, code, message: 'အကောင့်ကို ပိတ်ထားပါသည် သို့မဟုတ် သက်တမ်းကုန်ဆုံးနေပါသည်' });
+        return null;
+      }
+    } else {
+      if (parent.expires_at) effectiveExpiresAt = Number(parent.expires_at);
+      if ((parent.role || '').toUpperCase() === 'MANAGER' && parent.admin_phone) {
+        const { rows: rootRows } = await pool.query(
+          `SELECT status, expires_at FROM users WHERE phone_no = $1 LIMIT 1`,
+          [parent.admin_phone]
+        );
+        const rootAdmin = rootRows[0];
+        if (!rootAdmin || rootAdmin.status === 'off') {
+          sendJson(res, 403, { success: false, code: 'account_inactive', message: 'Main Admin အကောင့် ပိတ်ထားပါသည်' });
+          return null;
+        }
+        if (rootAdmin.expires_at) effectiveExpiresAt = Number(rootAdmin.expires_at);
+        if (rootAdmin.status === 'expired' && !allowExpired) {
+          sendJson(res, 403, { success: false, code: 'account_expired', message: 'အကောင့် သက်တမ်းကုန်ဆုံးသွားပါပြီ။ သက်တမ်းတိုးရန် ဆက်သွယ်ပါ (Account Expired)' });
+          return null;
+        }
+      }
+    }
+  }
+
+  if (!allowExpired && (sess.status === 'expired' || (effectiveExpiresAt > 0 && now > effectiveExpiresAt))) {
+    sendJson(res, 403, {
+      success: false,
+      code: 'account_expired',
+      status: 'expired',
+      message: 'အကောင့် သက်တမ်းကုန်ဆုံးသွားပါပြီ။ သက်တမ်းတိုးရန် ဆက်သွယ်ပါ (Account Expired)'
+    });
+    return null;
+  }
+
+  const tenantPhone = allowExpired && sess.status === 'expired'
+    ? (role === 'CASHIER' ? sess.admin_phone : sess.phone_no)
+    : await resolveTenantPhone(pool, sess.phone_no);
   if (!tenantPhone) {
     sendJson(res, 403, { success: false, code: 'account_inactive', message: 'အကောင့်ကို ပိတ်ထားပါသည် သို့မဟုတ် ဖျက်လိုက်ပြီးဖြစ်ပါသည်' });
     return null;
@@ -2108,6 +2433,11 @@ function isPurchaseVoucherObj(v) {
 }
 
 const server = http.createServer(async (req, res) => {
+  res.on('error', (resErr) => {
+    if (resErr && resErr.code !== 'EPIPE' && resErr.code !== 'ECONNRESET') {
+      console.error('[RES STREAM ERROR]', formatSafeError(resErr));
+    }
+  });
   res._corsHeaders = buildCorsHeaders(req);
   if (req.method === 'OPTIONS') {
     const optHeaders = buildCorsHeaders(req);
@@ -2121,6 +2451,7 @@ const server = http.createServer(async (req, res) => {
     let parsedUrl = url.parse(req.url, true);
     let pathname = parsedUrl.pathname || '/';
     let method = req.method;
+    req._maxBodyBytes = getMaxBodyBytesForRoute(pathname);
     const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase().trim();
 
     // APK Metadata endpoint for Landing Page
@@ -2178,7 +2509,19 @@ const server = http.createServer(async (req, res) => {
       dlHeaders['Content-Disposition'] = `attachment; filename="${path.basename(apkPath)}"`;
       dlHeaders['Cache-Control'] = 'no-cache';
       res.writeHead(200, dlHeaders);
-      fs.createReadStream(apkPath).pipe(res);
+      const apkStream = fs.createReadStream(apkPath);
+      apkStream.on('error', (streamErr) => {
+        console.error('[APK STREAM ERROR]', redactSensitiveText(streamErr.message));
+        if (!res.headersSent) {
+          sendJson(res, 500, { success: false, message: 'Failed to read APK file' });
+        } else {
+          try { res.destroy(streamErr); } catch (_) {}
+        }
+      });
+      res.on('close', () => {
+        try { apkStream.destroy(); } catch (_) {}
+      });
+      apkStream.pipe(res);
       return;
     }
     res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -2288,7 +2631,15 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': ext === '.html' ? 'no-cache, no-store, must-revalidate' : 'public, max-age=86400'
       });
       if (req.method === 'GET') {
-        fs.createReadStream(targetPath).pipe(res);
+        const fileStream = fs.createReadStream(targetPath);
+        fileStream.on('error', (streamErr) => {
+          console.error('[STATIC STREAM ERROR]', redactSensitiveText(streamErr.message));
+          try { res.destroy(streamErr); } catch (_) {}
+        });
+        res.on('close', () => {
+          try { fileStream.destroy(); } catch (_) {}
+        });
+        fileStream.pipe(res);
       } else {
         res.end();
       }
@@ -2306,7 +2657,15 @@ const server = http.createServer(async (req, res) => {
           'Cache-Control': 'no-cache, no-store, must-revalidate'
         });
         if (req.method === 'GET') {
-          fs.createReadStream(indexPath).pipe(res);
+          const indexStream = fs.createReadStream(indexPath);
+          indexStream.on('error', (streamErr) => {
+            console.error('[SPA INDEX STREAM ERROR]', redactSensitiveText(streamErr.message));
+            try { res.destroy(streamErr); } catch (_) {}
+          });
+          res.on('close', () => {
+            try { indexStream.destroy(); } catch (_) {}
+          });
+          indexStream.pipe(res);
         } else {
           res.end();
         }
@@ -2364,15 +2723,29 @@ const server = http.createServer(async (req, res) => {
       try {
         gwBody = await parseJsonBody(req);
       } catch (e) {
-        return sendJson(res, e?.message === 'Payload too large' ? 413 : 400, {
-          success: false,
-          message: e?.message === 'Payload too large' ? 'Payload too large' : 'Invalid JSON body'
-        });
+        const isTooLarge = e?.statusCode === 413 || e?.message === 'Payload too large';
+        sendJson(
+          res,
+          isTooLarge ? 413 : 400,
+          {
+            success: false,
+            message: isTooLarge ? 'Payload too large' : 'Invalid JSON body'
+          },
+          isTooLarge ? { Connection: 'close' } : null
+        );
+        if (isTooLarge) {
+          try { req.destroy(); } catch (_) {}
+        }
+        return;
       }
       const op = typeof gwBody?.op === 'string' ? gwBody.op.trim() : '';
       const target = Object.prototype.hasOwnProperty.call(GATEWAY_OPS, op) ? GATEWAY_OPS[op] : null;
       if (!target) {
         return sendJson(res, 400, { success: false, message: 'Invalid operation' });
+      }
+      const targetLimit = getMaxBodyBytesForRoute(target.path);
+      if ((req._bodySizeBytes || 0) > targetLimit) {
+        return sendJson(res, 413, { success: false, message: 'Payload too large' });
       }
       const nextQuery = {};
       if (gwBody?.query && typeof gwBody.query === 'object' && !Array.isArray(gwBody.query)) {
@@ -2388,6 +2761,7 @@ const server = http.createServer(async (req, res) => {
           : {};
       method = target.method;
       pathname = target.path;
+      req._maxBodyBytes = targetLimit;
       parsedUrl = { ...parsedUrl, pathname: target.path, path: target.path, query: nextQuery };
       req._preparsedBody = nextPayload;
     }
@@ -2482,10 +2856,11 @@ const server = http.createServer(async (req, res) => {
           const statusRateKey = `check_status:${clientIp}`;
           const rateCheck = checkRateLimit(statusRateKey, 120, 5 * 60 * 1000);
           if (rateCheck.blocked) {
-            return sendJson(res, 429, {
-              success: false,
-              message: `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
-            });
+            return sendRateLimitedJson(
+              res,
+              rateCheck,
+              `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
+            );
           }
           recordFailedAttempt(statusRateKey, 5 * 60 * 1000);
         }
@@ -2610,10 +2985,11 @@ const server = http.createServer(async (req, res) => {
       const rateKey = `check_phone:${clientIp}`;
       const rateCheck = checkRateLimit(rateKey, 30, 10 * 60 * 1000);
       if (rateCheck.blocked) {
-        return sendJson(res, 429, {
-          success: false,
-          message: `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
-        });
+        return sendRateLimitedJson(
+          res,
+          rateCheck,
+          `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
+        );
       }
       recordFailedAttempt(rateKey, 10 * 60 * 1000);
 
@@ -2641,10 +3017,11 @@ const server = http.createServer(async (req, res) => {
       const clientIp = getClientIp(req);
       const rateCheck = checkRateLimit(`register:${clientIp}`, 15, 10 * 60 * 1000);
       if (rateCheck.blocked) {
-        return sendJson(res, 429, {
-          success: false,
-          message: `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ထပ်မံကြိုးစားပါ`
-        });
+        return sendRateLimitedJson(
+          res,
+          rateCheck,
+          `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ထပ်မံကြိုးစားပါ`
+        );
       }
 
       const body = await parseJsonBody(req);
@@ -2812,69 +3189,90 @@ const server = http.createServer(async (req, res) => {
       }
 
       const cleanJoinCode = String(joinCode).trim();
-      const { rows: matchedRows } = await pool.query(
-        `SELECT * FROM users WHERE TRIM(join_code) = $1 LIMIT 1`,
-        [cleanJoinCode]
-      );
-
-      if (matchedRows.length === 0) {
-        return sendJson(res, 404, { success: false, code: 'CODE_NOT_FOUND', message: 'Code Error: ဤ Code ဖြင့် Cashier အကောင့် မတွေ့ရှိပါ' });
-      }
-
-      const targetUser = matchedRows[0];
-      const targetRole = (targetUser.role || 'ADMIN').toUpperCase();
-      if (targetRole === 'MANAGER') {
-        return sendJson(res, 400, {
-          success: false,
-          code: 'WRONG_ROLE_CODE',
-          message: 'Code Error: ဤ Code သည် Manager Account Code ဖြစ်သောကြောင့် Add Cashier တွင် ထည့်သွင်း၍ မရပါ'
-        });
-      }
-      if (targetRole !== 'CASHIER') {
-        return sendJson(res, 400, {
-          success: false,
-          code: 'WRONG_ROLE_CODE',
-          message: 'Code Error: ဤ Code သည် Cashier Code မဟုတ်ပါ'
-        });
-      }
-
-      const cashier = targetUser;
       const newAdminPhone = auth.tenantPhone; // ADMIN -> admin.phone_no, MANAGER -> manager.phone_no
-      const { rows: adminRows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [newAdminPhone]);
-      const adminUser = adminRows[0] || null;
+      const joinOutcome = await withTransaction(async (client) => {
+        const { rows: matchedRows } = await client.query(
+          `SELECT * FROM users WHERE TRIM(join_code) = $1 LIMIT 1 FOR UPDATE`,
+          [cleanJoinCode]
+        );
+        if (matchedRows.length === 0) {
+          return { statusCode: 404, code: 'CODE_NOT_FOUND', message: 'Code Error: ဤ Code ဖြင့် Cashier အကောင့် မတွေ့ရှိပါ' };
+        }
+        const targetUser = matchedRows[0];
+        const targetRole = (targetUser.role || 'ADMIN').toUpperCase();
+        if (targetRole === 'MANAGER') {
+          return {
+            statusCode: 400,
+            code: 'WRONG_ROLE_CODE',
+            message: 'Code Error: ဤ Code သည် Manager Account Code ဖြစ်သောကြောင့် Add Cashier တွင် ထည့်သွင်း၍ မရပါ'
+          };
+        }
+        if (targetRole !== 'CASHIER') {
+          return {
+            statusCode: 400,
+            code: 'WRONG_ROLE_CODE',
+            message: 'Code Error: ဤ Code သည် Cashier Code မဟုတ်ပါ'
+          };
+        }
+        if (targetUser.status === 'on' && targetUser.admin_phone && targetUser.admin_phone !== newAdminPhone) {
+          return {
+            statusCode: 409,
+            code: 'ALREADY_LINKED',
+            message: 'ဤ Cashier အကောင့်သည် အခြား Admin/Manager နှင့် ချိတ်ဆက်ပြီးသား ဖြစ်ပါသည်'
+          };
+        }
 
-      const newBusinessName = (adminUser && adminUser.business_name) ? adminUser.business_name : cashier.business_name;
-      const newBusinessType = (adminUser && adminUser.business_type) ? adminUser.business_type : cashier.business_type;
-      const newAddress = (adminUser && adminUser.address) ? adminUser.address : cashier.address;
-      const newExpiresAt = (adminUser && adminUser.expires_at) ? Number(adminUser.expires_at) : Number(cashier.expires_at);
+        const { rows: adminRows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [newAdminPhone]);
+        const adminUser = adminRows[0] || null;
+        if (!adminUser || adminUser.status !== 'on') {
+          return { statusCode: 403, message: 'Admin သို့မဟုတ် Manager အကောင့် ပိတ်ထားပါသည်' };
+        }
 
-      await pool.query(
-        `UPDATE users
-         SET status = 'on',
-             admin_phone = $1,
-             business_name = $2,
-             business_type = $3,
-             address = $4,
-             expires_at = $5
-         WHERE phone_no = $6`,
-        [newAdminPhone, newBusinessName, newBusinessType, newAddress, newExpiresAt, cashier.phone_no]
-      );
+        const newBusinessName = adminUser.business_name || targetUser.business_name;
+        const newBusinessType = adminUser.business_type || targetUser.business_type;
+        const newAddress = adminUser.address || targetUser.address;
+        const newExpiresAt = adminUser.expires_at ? Number(adminUser.expires_at) : Number(targetUser.expires_at);
 
-      console.log(`[CASHIER] Cashier ${cashier.phone_no} joined with Parent ${newAdminPhone}`);
+        await client.query(
+          `UPDATE users
+           SET status = 'on',
+               admin_phone = $1,
+               business_name = $2,
+               business_type = $3,
+               address = $4,
+               expires_at = $5
+           WHERE phone_no = $6`,
+          [newAdminPhone, newBusinessName, newBusinessType, newAddress, newExpiresAt, targetUser.phone_no]
+        );
+        return {
+          statusCode: 200,
+          cashier: {
+            phoneNo: targetUser.phone_no,
+            username: targetUser.username,
+            businessName: newBusinessName,
+            businessType: newBusinessType,
+            address: newAddress || '',
+            role: 'CASHIER',
+            status: 'on',
+            joinCode: targetUser.join_code,
+            adminPhone: newAdminPhone
+          }
+        };
+      });
+
+      if (joinOutcome.statusCode !== 200) {
+        return sendJson(res, joinOutcome.statusCode, {
+          success: false,
+          ...(joinOutcome.code ? { code: joinOutcome.code } : {}),
+          message: joinOutcome.message
+        });
+      }
+
+      console.log(`[CASHIER] Cashier ${joinOutcome.cashier.phoneNo} joined with Parent ${newAdminPhone}`);
       return sendJson(res, 200, {
         success: true,
-        message: `Cashier '${cashier.username}' (${cashier.phone_no}) ကို အောင်မြင်စွာ Join ပေးပြီးပါပြီ`,
-        cashier: {
-          phoneNo: cashier.phone_no,
-          username: cashier.username,
-          businessName: newBusinessName,
-          businessType: newBusinessType,
-          address: newAddress || '',
-          role: 'CASHIER',
-          status: 'on',
-          joinCode: cashier.join_code,
-          adminPhone: newAdminPhone
-        }
+        message: `Cashier '${joinOutcome.cashier.username}' (${joinOutcome.cashier.phoneNo}) ကို အောင်မြင်စွာ Join ပေးပြီးပါပြီ`,
+        cashier: joinOutcome.cashier
       });
     }
 
@@ -2892,67 +3290,91 @@ const server = http.createServer(async (req, res) => {
       }
 
       const cleanJoinCode = String(joinCode).trim();
-      const { rows: matchedRows } = await pool.query(
-        `SELECT * FROM users WHERE TRIM(join_code) = $1 LIMIT 1`,
-        [cleanJoinCode]
-      );
-      if (matchedRows.length === 0) {
-        return sendJson(res, 404, { success: false, code: 'CODE_NOT_FOUND', message: 'Code Error: ဤ Code ဖြင့် Manager အကောင့် မတွေ့ရှိပါ' });
-      }
-
-      const targetUser = matchedRows[0];
-      const targetRole = (targetUser.role || 'ADMIN').toUpperCase();
-      if (targetRole === 'CASHIER') {
-        return sendJson(res, 400, {
-          success: false,
-          code: 'WRONG_ROLE_CODE',
-          message: 'Code Error: ဤ Code သည် Cashier Account Code ဖြစ်သောကြောင့် Add Manager တွင် ထည့်သွင်း၍ မရပါ'
-        });
-      }
-      if (targetRole !== 'MANAGER') {
-        return sendJson(res, 400, {
-          success: false,
-          code: 'WRONG_ROLE_CODE',
-          message: 'Code Error: ဤ Code သည် Manager Code မဟုတ်ပါ'
-        });
-      }
-
       const mainAdminPhone = auth.actorPhone;
-      const { rows: adminRows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [mainAdminPhone]);
-      const adminUser = adminRows[0] || null;
-      const newExpiresAt = (adminUser && adminUser.expires_at) ? Number(adminUser.expires_at) : Number(targetUser.expires_at);
-      // Preserve branch's own shop name/type/address if specified
-      const finalBName = targetUser.business_name || (adminUser?.business_name || '');
-      const finalBType = targetUser.business_type || (adminUser?.business_type || '');
-      const finalAddr = targetUser.address || (adminUser?.address || '');
+      const joinOutcome = await withTransaction(async (client) => {
+        const { rows: matchedRows } = await client.query(
+          `SELECT * FROM users WHERE TRIM(join_code) = $1 LIMIT 1 FOR UPDATE`,
+          [cleanJoinCode]
+        );
+        if (matchedRows.length === 0) {
+          return { statusCode: 404, code: 'CODE_NOT_FOUND', message: 'Code Error: ဤ Code ဖြင့် Manager အကောင့် မတွေ့ရှိပါ' };
+        }
 
-      await pool.query(
-        `UPDATE users
-         SET status = 'on',
-             admin_phone = $1,
-             business_name = $2,
-             business_type = $3,
-             address = $4,
-             expires_at = $5
-         WHERE phone_no = $6`,
-        [mainAdminPhone, finalBName, finalBType, finalAddr, newExpiresAt, targetUser.phone_no]
-      );
+        const targetUser = matchedRows[0];
+        const targetRole = (targetUser.role || 'ADMIN').toUpperCase();
+        if (targetRole === 'CASHIER') {
+          return {
+            statusCode: 400,
+            code: 'WRONG_ROLE_CODE',
+            message: 'Code Error: ဤ Code သည် Cashier Account Code ဖြစ်သောကြောင့် Add Manager တွင် ထည့်သွင်း၍ မရပါ'
+          };
+        }
+        if (targetRole !== 'MANAGER') {
+          return {
+            statusCode: 400,
+            code: 'WRONG_ROLE_CODE',
+            message: 'Code Error: ဤ Code သည် Manager Code မဟုတ်ပါ'
+          };
+        }
+        if (targetUser.status === 'on' && targetUser.admin_phone && targetUser.admin_phone !== mainAdminPhone) {
+          return {
+            statusCode: 409,
+            code: 'ALREADY_LINKED',
+            message: 'ဤ Manager အကောင့်သည် အခြား Main Admin နှင့် ချိတ်ဆက်ပြီးသား ဖြစ်ပါသည်'
+          };
+        }
 
-      console.log(`[MANAGER] Manager ${targetUser.phone_no} (${finalBName}) approved under Main Admin ${mainAdminPhone}`);
+        const { rows: adminRows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [mainAdminPhone]);
+        const adminUser = adminRows[0] || null;
+        if (!adminUser || adminUser.status !== 'on') {
+          return { statusCode: 403, message: 'Main Admin အကောင့် ပိတ်ထားပါသည်' };
+        }
+        const newExpiresAt = adminUser.expires_at ? Number(adminUser.expires_at) : Number(targetUser.expires_at);
+        // Preserve branch's own shop name/type/address if specified
+        const finalBName = targetUser.business_name || (adminUser.business_name || '');
+        const finalBType = targetUser.business_type || (adminUser.business_type || '');
+        const finalAddr = targetUser.address || (adminUser.address || '');
+
+        await client.query(
+          `UPDATE users
+           SET status = 'on',
+               admin_phone = $1,
+               business_name = $2,
+               business_type = $3,
+               address = $4,
+               expires_at = $5
+           WHERE phone_no = $6`,
+          [mainAdminPhone, finalBName, finalBType, finalAddr, newExpiresAt, targetUser.phone_no]
+        );
+        return {
+          statusCode: 200,
+          manager: {
+            phoneNo: targetUser.phone_no,
+            username: targetUser.username,
+            businessName: finalBName,
+            businessType: finalBType,
+            address: finalAddr,
+            role: 'MANAGER',
+            status: 'on',
+            joinCode: targetUser.join_code,
+            adminPhone: mainAdminPhone
+          }
+        };
+      });
+
+      if (joinOutcome.statusCode !== 200) {
+        return sendJson(res, joinOutcome.statusCode, {
+          success: false,
+          ...(joinOutcome.code ? { code: joinOutcome.code } : {}),
+          message: joinOutcome.message
+        });
+      }
+
+      console.log(`[MANAGER] Manager ${joinOutcome.manager.phoneNo} (${joinOutcome.manager.businessName}) approved under Main Admin ${mainAdminPhone}`);
       return sendJson(res, 200, {
         success: true,
-        message: `Manager '${targetUser.username}' (${targetUser.phone_no}) ကို ဆိုင်ခွဲ Manager အဖြစ် အတည်ပြုပြီးပါပြီ`,
-        manager: {
-          phoneNo: targetUser.phone_no,
-          username: targetUser.username,
-          businessName: finalBName,
-          businessType: finalBType,
-          address: finalAddr,
-          role: 'MANAGER',
-          status: 'on',
-          joinCode: targetUser.join_code,
-          adminPhone: mainAdminPhone
-        }
+        message: `Manager '${joinOutcome.manager.username}' (${joinOutcome.manager.phoneNo}) ကို ဆိုင်ခွဲ Manager အဖြစ် အတည်ပြုပြီးပါပြီ`,
+        manager: joinOutcome.manager
       });
     }
 
@@ -3019,17 +3441,23 @@ const server = http.createServer(async (req, res) => {
       if (!managerPhone) {
         return sendJson(res, 400, { success: false, message: 'Manager ဖုန်းနံပါတ် လိုအပ်ပါသည်' });
       }
-      const { rows } = await pool.query(
-        `SELECT phone_no, role, admin_phone FROM users WHERE phone_no = $1 LIMIT 1`,
-        [managerPhone]
-      );
-      const target = rows[0];
-      if (!target || (target.role || '').toUpperCase() !== 'MANAGER' || target.admin_phone !== auth.actorPhone) {
+      const toggleOutcome = await withTransaction(async (client) => {
+        const { rows } = await client.query(
+          `SELECT phone_no, role, admin_phone FROM users WHERE phone_no = $1 FOR UPDATE`,
+          [managerPhone]
+        );
+        const target = rows[0];
+        if (!target || (target.role || '').toUpperCase() !== 'MANAGER' || target.admin_phone !== auth.actorPhone) {
+          return { forbidden: true };
+        }
+        await client.query(`UPDATE users SET status = $1 WHERE phone_no = $2`, [nextSt, managerPhone]);
+        if (nextSt === 'off') {
+          await client.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [managerPhone]);
+        }
+        return { forbidden: false };
+      });
+      if (toggleOutcome.forbidden) {
         return sendJson(res, 403, { success: false, message: 'ဤ Manager အကောင့်အား စီမံခွင့်မရှိပါ' });
-      }
-      await pool.query(`UPDATE users SET status = $1 WHERE phone_no = $2`, [nextSt, managerPhone]);
-      if (nextSt === 'off') {
-        await pool.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [managerPhone]).catch(() => {});
       }
       return sendJson(res, 200, {
         success: true,
@@ -3050,17 +3478,27 @@ const server = http.createServer(async (req, res) => {
       if (!managerPhone) {
         return sendJson(res, 400, { success: false, message: 'Manager ဖုန်းနံပါတ် လိုအပ်ပါသည်' });
       }
-      const { rows } = await pool.query(`SELECT phone_no, role, admin_phone FROM users WHERE phone_no = $1 LIMIT 1`, [managerPhone]);
-      const target = rows[0];
-      if (!target) {
+      const removeOutcome = await withTransaction(async (client) => {
+        const { rows } = await client.query(
+          `SELECT phone_no, role, admin_phone FROM users WHERE phone_no = $1 FOR UPDATE`,
+          [managerPhone]
+        );
+        const target = rows[0];
+        if (!target) {
+          return { alreadyGone: true };
+        }
+        if ((target.role || '').toUpperCase() !== 'MANAGER' || target.admin_phone !== auth.actorPhone) {
+          return { forbidden: true };
+        }
+        await deleteUserCascade(client, managerPhone);
+        return { removed: true };
+      });
+      if (removeOutcome.alreadyGone) {
         return sendJson(res, 200, { success: true, message: 'Manager account removed' });
       }
-      if ((target.role || '').toUpperCase() !== 'MANAGER' || target.admin_phone !== auth.actorPhone) {
+      if (removeOutcome.forbidden) {
         return sendJson(res, 403, { success: false, message: 'ခွင့်ပြုချက်မရှိပါ' });
       }
-      await withTransaction(async (client) => {
-        await deleteUserCascade(client, managerPhone);
-      });
       console.log(`[MANAGER] Removed branch manager ${managerPhone} by Admin ${auth.actorPhone}`);
       return sendJson(res, 200, { success: true, message: 'Manager အကောင့်နှင့် ဆိုင်ခွဲ Data များကို ဖျက်ပြီးပါပြီ' });
     }
@@ -3128,10 +3566,12 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Recalculate stock accurately for targeted branch(es)
-      for (const tPhone of targetPhones) {
-        await recalculateUserProductStock(pool, tPhone);
-      }
+      // Recalculate stock accurately for targeted branch(es) inside an atomic transaction
+      await withTransaction(async (client) => {
+        for (const tPhone of targetPhones) {
+          await recalculateUserProductStock(client, tPhone);
+        }
+      });
 
       const [
         allProductsRes,
@@ -3379,19 +3819,31 @@ const server = http.createServer(async (req, res) => {
       if (!cashierPhone) {
         return sendJson(res, 400, { success: false, message: 'Cashier ဖုန်းနံပါတ် လိုအပ်ပါသည်' });
       }
-      const { rows } = await pool.query(`SELECT phone_no, role, admin_phone FROM users WHERE phone_no = $1 LIMIT 1`, [cashierPhone]);
-      const target = rows[0];
-      if (!target) {
+      const removeCashierOutcome = await withTransaction(async (client) => {
+        const { rows } = await client.query(
+          `SELECT phone_no, role, admin_phone FROM users WHERE phone_no = $1 FOR UPDATE`,
+          [cashierPhone]
+        );
+        const target = rows[0];
+        if (!target) {
+          return { alreadyGone: true };
+        }
+        if (target.role !== 'CASHIER') {
+          return { statusCode: 403, message: 'Cashier အကောင့်ကိုသာ ဖျက်ခွင့်ရှိပါသည်' };
+        }
+        if (target.admin_phone && target.admin_phone !== auth.tenantPhone) {
+          return { statusCode: 403, message: 'ခွင့်ပြုချက်မရှိပါ' };
+        }
+        await client.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [cashierPhone]);
+        await client.query(`DELETE FROM users WHERE phone_no = $1`, [cashierPhone]);
+        return { removed: true };
+      });
+      if (removeCashierOutcome.alreadyGone) {
         return sendJson(res, 200, { success: true, message: 'Cashier account removed' });
       }
-      if (target.role !== 'CASHIER') {
-        return sendJson(res, 403, { success: false, message: 'Cashier အကောင့်ကိုသာ ဖျက်ခွင့်ရှိပါသည်' });
+      if (removeCashierOutcome.statusCode) {
+        return sendJson(res, removeCashierOutcome.statusCode, { success: false, message: removeCashierOutcome.message });
       }
-      if (target.admin_phone && target.admin_phone !== auth.tenantPhone) {
-        return sendJson(res, 403, { success: false, message: 'ခွင့်ပြုချက်မရှိပါ' });
-      }
-      await pool.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [cashierPhone]);
-      await pool.query(`DELETE FROM users WHERE phone_no = $1`, [cashierPhone]);
       console.log(`[CASHIER] Removed cashier ${cashierPhone} by Parent ${auth.tenantPhone}`);
       return sendJson(res, 200, { success: true, message: 'Cashier အကောင့် ဖျက်ပြီးပါပြီ' });
     }
@@ -3408,11 +3860,12 @@ const server = http.createServer(async (req, res) => {
       const rateKey = `login:${getClientIp(req)}:${String(phoneNo).trim()}`;
       const rateCheck = checkRateLimit(rateKey, 10, 10 * 60 * 1000);
       if (rateCheck.blocked) {
-        return sendJson(res, 429, {
-          success: false,
-          status: 'rate_limited',
-          message: `Password မှားယွင်းမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
-        });
+        return sendRateLimitedJson(
+          res,
+          rateCheck,
+          `Password မှားယွင်းမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`,
+          { status: 'rate_limited' }
+        );
       }
 
       const { rows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [phoneNo]);
@@ -3512,28 +3965,28 @@ const server = http.createServer(async (req, res) => {
         maxDevices: evalResult.maxDevices,
         authToken: session.rawToken,
         deviceDetails: evalResult.deviceDetails,
-        lastLoginAt: Number(user.last_login_at) || Date.now(),
-        lastLoginModel: user.last_login_model || cleanModel,
-        lastLoginDevice: user.last_login_device || deviceId || '',
+        lastLoginAt: Number(activeUser.last_login_at) || Date.now(),
+        lastLoginModel: activeUser.last_login_model || cleanModel,
+        lastLoginDevice: activeUser.last_login_device || deviceId || '',
         supportPhone: sc.supportPhone,
         supportViber: sc.supportViber,
         supportTelegram: sc.supportTelegram,
         supportMessenger: sc.supportMessenger,
         user: {
-          phoneNo: user.phone_no,
-          username: user.username,
-          businessName: user.business_name,
-          businessType: user.business_type,
-          address: user.address,
-          role: user.role,
-          joinCode: user.join_code || '',
-          adminPhone: user.admin_phone || '',
-          deviceId: deviceId || user.device_id,
+          phoneNo: activeUser.phone_no,
+          username: activeUser.username,
+          businessName: activeUser.business_name,
+          businessType: activeUser.business_type,
+          address: activeUser.address,
+          role: activeUser.role,
+          joinCode: activeUser.join_code || '',
+          adminPhone: activeUser.admin_phone || '',
+          deviceId: deviceId || activeUser.device_id,
           devices: evalResult.devices,
           deviceDetails: evalResult.deviceDetails,
-          lastLoginAt: Number(user.last_login_at) || Date.now(),
-          lastLoginModel: user.last_login_model || cleanModel,
-          lastLoginDevice: user.last_login_device || deviceId || '',
+          lastLoginAt: Number(activeUser.last_login_at) || Date.now(),
+          lastLoginModel: activeUser.last_login_model || cleanModel,
+          lastLoginDevice: activeUser.last_login_device || deviceId || '',
           status: evalResult.status,
           expiresAt: evalResult.expiresAt,
           daysLeft: evalResult.daysLeft
@@ -3634,7 +4087,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/delete-user' && method === 'POST') {
       const body = await parseJsonBody(req);
       const { phoneNo, password } = body;
-      const auth = await authenticateSyncOrUserRequest(req, res, phoneNo);
+      const auth = await authenticateSyncOrUserRequest(req, res, phoneNo, { allowExpired: true });
       if (!auth) return;
       if (!phoneNo || !password) {
         return sendJson(res, 400, { success: false, message: 'ဖုန်းနံပါတ် နှင့် Password ဖြည့်ပါ' });
@@ -3678,10 +4131,11 @@ const server = http.createServer(async (req, res) => {
       const rateKey = `admin_setup:${getClientIp(req)}`;
       const rateCheck = checkRateLimit(rateKey, 10, 10 * 60 * 1000);
       if (rateCheck.blocked) {
-        return sendJson(res, 429, {
-          success: false,
-          message: `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
-        });
+        return sendRateLimitedJson(
+          res,
+          rateCheck,
+          `တောင်းဆိုမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
+        );
       }
       recordFailedAttempt(rateKey, 10 * 60 * 1000);
 
@@ -3733,10 +4187,11 @@ const server = http.createServer(async (req, res) => {
       const rateKey = `admin_login:${getClientIp(req)}`;
       const rateCheck = checkRateLimit(rateKey, 10, 10 * 60 * 1000);
       if (rateCheck.blocked) {
-        return sendJson(res, 429, {
-          success: false,
-          message: `Admin Login မှားယွင်းမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
-        });
+        return sendRateLimitedJson(
+          res,
+          rateCheck,
+          `Admin Login မှားယွင်းမှု များလွန်းပါသဖြင့် ${rateCheck.retrySec} စက္ကန့်အကြာတွင် ပြန်လည်ကြိုးစားပါ`
+        );
       }
 
       const body = await parseJsonBody(req);
@@ -3808,12 +4263,13 @@ const server = http.createServer(async (req, res) => {
 
       const body = await parseJsonBody(req);
       const { oldPassword, newPassword } = body;
+      const cleanNewPass = typeof newPassword === 'string' ? newPassword : String(newPassword ?? '');
       const currentAdminPass = await getAdminPassword();
 
       if (!verifyPassword(oldPassword, currentAdminPass)) {
         return sendJson(res, 400, { success: false, message: 'လက်ရှိ Admin စကားဝှက် မှားယွင်းနေပါသည်' });
       }
-      if (!newPassword || newPassword.length < 4) {
+      if (!cleanNewPass || cleanNewPass.length < 4) {
         return sendJson(res, 400, { success: false, message: 'စကားဝှက်အသစ်သည် အနည်းဆုံး ၄ လုံး ရှိရပါမည်' });
       }
 
@@ -3821,7 +4277,7 @@ const server = http.createServer(async (req, res) => {
         `INSERT INTO app_settings (key, value, updated_at)
          VALUES ('admin_password', $1, $2)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-        [hashPassword(newPassword), Date.now()]
+        [hashPassword(cleanNewPass), Date.now()]
       );
       await pool.query(`DELETE FROM admin_sessions WHERE token_hash <> $1`, [adminAuth.tokenHash]).catch(() => {});
       return sendJson(res, 200, { success: true, message: 'Admin စကားဝှက်ကို အောင်မြင်စွာ ပြောင်းလဲပြီးပါပြီ' });
@@ -3885,12 +4341,18 @@ const server = http.createServer(async (req, res) => {
         updates.push(['support_messenger', String(body.supportMessenger || '').trim() || 'https://m.me/mobilefirmwarepaid']);
       }
 
-      for (const [k, v] of updates) {
-        await pool.query(
-          `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, $3)
-           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-          [k, v, now]
-        );
+      if (updates.length > 0) {
+        const settingKeys = updates.map(([k]) => k);
+        const settingVals = updates.map(([, v]) => v);
+        await withTransaction(async (client) => {
+          await client.query(
+            `INSERT INTO app_settings (key, value, updated_at)
+             SELECT k, v, $3
+             FROM unnest($1::text[], $2::text[]) AS t(k, v)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+            [settingKeys, settingVals, now]
+          );
+        });
       }
 
       const [trialEnabled, tg, sc] = await Promise.all([
@@ -3936,7 +4398,7 @@ const server = http.createServer(async (req, res) => {
         );
         return sendJson(res, 200, { success: true, message: 'Telegram သို့ Test Backup ဖိုင် (.json.gz) အောင်မြင်စွာ ပို့ပြီးပါပြီ!' });
       } catch (err) {
-        console.error('[TELEGRAM TEST ERROR]', err && err.stack ? err.stack : err);
+        console.error('[TELEGRAM TEST ERROR]', formatSafeError(err));
         return sendJson(res, 400, { success: false, message: 'Telegram သို့ ပို့၍မရပါ (Bot Token, Chat ID သို့မဟုတ် အင်တာနက်ချိတ်ဆက်မှုကို စစ်ဆေးပါ)' });
       }
     }
@@ -4151,110 +4613,159 @@ const server = http.createServer(async (req, res) => {
       if (!adminAuth) return;
 
       const body = await parseJsonBody(req);
-      const { phoneNo, days, action, newStatus, customExpiry } = body;
-      const { rows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [phoneNo]);
-      const user = rows[0];
-      if (!user) {
-        return sendJson(res, 404, { success: false, message: 'အကောင့် ရှာမတွေ့ပါ (User not found)' });
+      const { phoneNo: rawPhoneNo, days, action, newStatus, customExpiry } = body || {};
+      const phoneNo = String(rawPhoneNo || '').trim();
+      if (!phoneNo) {
+        return sendJson(res, 400, { success: false, message: 'phoneNo လိုအပ်ပါသည်' });
       }
 
-      const now = Date.now();
-
-      if (action === 'reset_devices') {
-        await pool.query(
-          `UPDATE users SET devices = '[]'::jsonb, device_id = '', device_details = '[]'::jsonb, last_login_device = '' WHERE phone_no = $1`,
-          [phoneNo]
-        );
-        await pool.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [phoneNo]).catch(() => {});
-        return sendJson(res, 200, {
-          success: true,
-          message: 'စက်စာရင်း (Devices) များကို အောင်မြင်စွာ Reset ပြုလုပ်ပြီးပါပြီ'
-        });
+      const VALID_RENEW_STATUSES = new Set(['on', 'off', 'pending', 'expired']);
+      const normalizedStatus = newStatus !== undefined && newStatus !== null
+        ? String(newStatus).trim().toLowerCase()
+        : '';
+      if (action === 'set_status' && (!normalizedStatus || !VALID_RENEW_STATUSES.has(normalizedStatus))) {
+        return sendJson(res, 400, { success: false, message: 'status မမှန်ကန်ပါ (on, off, pending, expired)' });
+      }
+      if (!action && customExpiry !== undefined && customExpiry !== null && customExpiry !== '') {
+        const expCheck = Number(customExpiry);
+        if (!Number.isFinite(expCheck) || expCheck <= 0) {
+          return sendJson(res, 400, { success: false, message: 'customExpiry timestamp မမှန်ကန်ပါ' });
+        }
+      }
+      if (!action && !customExpiry && days !== undefined && days !== null && days !== '') {
+        const parsedDays = Number(days);
+        if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+          return sendJson(res, 400, { success: false, message: 'days တန်ဖိုး မှန်ကန်စွာ ဖြည့်ပါ' });
+        }
       }
 
-      if (action === 'remove_device' && body.deviceId) {
-        const targetDevId = String(body.deviceId).trim();
-        const curDevices = Array.isArray(user.devices) ? [...user.devices] : (user.device_id ? [user.device_id] : []);
-        const nextDevices = curDevices.filter(id => id !== targetDevId);
-        const curDetails = normalizeDeviceDetails(user.device_details, curDevices, user.device_id, Number(user.last_login_at) || Number(user.created_at) || 0);
-        const nextDetails = curDetails.filter(d => d.deviceId !== targetDevId);
-        const nextDeviceId = user.device_id === targetDevId ? (nextDevices[0] || '') : (user.device_id || '');
-        const nextLastDevice = user.last_login_device === targetDevId ? (nextDevices[0] || '') : (user.last_login_device || '');
-        await pool.query(
-          `UPDATE users SET devices = $1::jsonb, device_details = $2::jsonb, device_id = $3, last_login_device = $4 WHERE phone_no = $5`,
-          [JSON.stringify(nextDevices), JSON.stringify(nextDetails), nextDeviceId, nextLastDevice, phoneNo]
-        );
-        await pool.query(`DELETE FROM user_sessions WHERE phone_no = $1 AND device_id = $2`, [phoneNo, targetDevId]).catch(() => {});
-        return sendJson(res, 200, {
-          success: true,
-          message: `စက် (${targetDevId}) ကို ဖယ်ရှားပြီးပါပြီ`
-        });
-      }
-
-      async function propagateExpiry(targetUser, nextExp) {
-        if ((targetUser.role || 'ADMIN').toUpperCase() === 'ADMIN') {
-          const { rows: mgrs } = await pool.query(`SELECT phone_no FROM users WHERE role = 'MANAGER' AND admin_phone = $1`, [targetUser.phone_no]);
+      async function propagateExpiryTx(client, targetUser, nextExp) {
+        const tRole = (targetUser.role || 'ADMIN').toUpperCase();
+        if (tRole === 'ADMIN') {
+          const { rows: mgrs } = await client.query(`SELECT phone_no FROM users WHERE role = 'MANAGER' AND admin_phone = $1`, [targetUser.phone_no]);
           const parentPhones = [targetUser.phone_no, ...mgrs.map(m => m.phone_no)];
-          await pool.query(`UPDATE users SET expires_at = $1 WHERE role IN ('CASHIER', 'MANAGER') AND admin_phone = ANY($2::text[])`, [nextExp, parentPhones]);
-        } else if ((targetUser.role || 'ADMIN').toUpperCase() === 'MANAGER') {
-          await pool.query(`UPDATE users SET expires_at = $1 WHERE role = 'CASHIER' AND admin_phone = $2`, [nextExp, targetUser.phone_no]);
+          await client.query(`UPDATE users SET expires_at = $1 WHERE role IN ('CASHIER', 'MANAGER') AND admin_phone = ANY($2::text[])`, [nextExp, parentPhones]);
+        } else if (tRole === 'MANAGER') {
+          await client.query(`UPDATE users SET expires_at = $1 WHERE role = 'CASHIER' AND admin_phone = $2`, [nextExp, targetUser.phone_no]);
         }
       }
 
-      if (action === 'set_status' && newStatus) {
-        let updatedExpiry = Number(user.expires_at) || (now + SEVEN_DAYS_MS);
-        if (newStatus === 'on' && updatedExpiry <= now) {
-          updatedExpiry = now + (30 * 24 * 60 * 60 * 1000);
+      const renewOutcome = await withTransaction(async (client) => {
+        const { rows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 FOR UPDATE`, [phoneNo]);
+        const user = rows[0];
+        if (!user) {
+          return { statusCode: 404, payload: { success: false, message: 'အကောင့် ရှာမတွေ့ပါ (User not found)' } };
         }
-        await pool.query(
-          `UPDATE users SET status = $1, expires_at = $2 WHERE phone_no = $3`,
-          [newStatus, updatedExpiry, phoneNo]
-        );
-        await propagateExpiry(user, updatedExpiry);
-        if (newStatus === 'off') {
-          await pool.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [phoneNo]).catch(() => {});
-        }
-        return sendJson(res, 200, {
-          success: true,
-          message: `အကောင့် Status ကို ${newStatus.toUpperCase()} သို့ ပြောင်းလဲပြီးပါပြီ`,
-          status: newStatus,
-          expiresAt: updatedExpiry
-        });
-      }
 
-      if (customExpiry) {
-        const expMs = Number(customExpiry);
-        await pool.query(
+        const now = Date.now();
+
+        if (action === 'reset_devices') {
+          await client.query(
+            `UPDATE users SET devices = '[]'::jsonb, device_id = '', device_details = '[]'::jsonb, last_login_device = '' WHERE phone_no = $1`,
+            [phoneNo]
+          );
+          await client.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [phoneNo]);
+          return {
+            statusCode: 200,
+            payload: {
+              success: true,
+              message: 'စက်စာရင်း (Devices) များကို အောင်မြင်စွာ Reset ပြုလုပ်ပြီးပါပြီ'
+            }
+          };
+        }
+
+        if (action === 'remove_device' && body.deviceId) {
+          const targetDevId = String(body.deviceId).trim();
+          const curDevices = Array.from(new Set(
+            (Array.isArray(user.devices) ? user.devices : (user.device_id ? [user.device_id] : []))
+              .map(id => String(id || '').trim())
+              .filter(Boolean)
+          ));
+          const nextDevices = curDevices.filter(id => id !== targetDevId);
+          const curDetails = normalizeDeviceDetails(user.device_details, curDevices, user.device_id, Number(user.last_login_at) || Number(user.created_at) || 0);
+          const nextDetails = curDetails.filter(d => d.deviceId !== targetDevId);
+          const nextDeviceId = user.device_id === targetDevId ? (nextDevices[0] || '') : (user.device_id || '');
+          const nextLastDevice = user.last_login_device === targetDevId ? (nextDevices[0] || '') : (user.last_login_device || '');
+          await client.query(
+            `UPDATE users SET devices = $1::jsonb, device_details = $2::jsonb, device_id = $3, last_login_device = $4 WHERE phone_no = $5`,
+            [JSON.stringify(nextDevices), JSON.stringify(nextDetails), nextDeviceId, nextLastDevice, phoneNo]
+          );
+          await client.query(`DELETE FROM user_sessions WHERE phone_no = $1 AND device_id = $2`, [phoneNo, targetDevId]);
+          return {
+            statusCode: 200,
+            payload: {
+              success: true,
+              message: `စက် (${targetDevId}) ကို ဖယ်ရှားပြီးပါပြီ`
+            }
+          };
+        }
+
+        if (action === 'set_status' && normalizedStatus) {
+          let updatedExpiry = Number(user.expires_at) || (now + SEVEN_DAYS_MS);
+          if (normalizedStatus === 'on' && updatedExpiry <= now) {
+            updatedExpiry = now + (30 * 24 * 60 * 60 * 1000);
+          }
+          await client.query(
+            `UPDATE users SET status = $1, expires_at = $2 WHERE phone_no = $3`,
+            [normalizedStatus, updatedExpiry, phoneNo]
+          );
+          await propagateExpiryTx(client, user, updatedExpiry);
+          if (normalizedStatus === 'off' || normalizedStatus === 'expired') {
+            await client.query(`DELETE FROM user_sessions WHERE phone_no = $1`, [phoneNo]);
+          }
+          return {
+            statusCode: 200,
+            payload: {
+              success: true,
+              message: `အကောင့် Status ကို ${normalizedStatus.toUpperCase()} သို့ ပြောင်းလဲပြီးပါပြီ`,
+              status: normalizedStatus,
+              expiresAt: updatedExpiry
+            }
+          };
+        }
+
+        if (customExpiry) {
+          const expMs = Math.trunc(Number(customExpiry));
+          await client.query(
+            `UPDATE users SET expires_at = $1, status = 'on' WHERE phone_no = $2`,
+            [expMs, phoneNo]
+          );
+          await propagateExpiryTx(client, user, expMs);
+          const daysLeft = Math.ceil((expMs - now) / (24 * 60 * 60 * 1000));
+          return {
+            statusCode: 200,
+            payload: {
+              success: true,
+              message: 'သက်တမ်း သတ်မှတ်ခြင်း အောင်မြင်ပါသည်',
+              expiresAt: expMs,
+              daysLeft: Math.max(0, daysLeft)
+            }
+          };
+        }
+
+        const extendDays = (days !== undefined && days !== null && days !== '') ? Number(days) : 30;
+        const currentExpiry = (Number(user.expires_at) && Number(user.expires_at) > now) ? Number(user.expires_at) : now;
+        const newExpiry = Math.trunc(currentExpiry + (extendDays * 24 * 60 * 60 * 1000));
+        await client.query(
           `UPDATE users SET expires_at = $1, status = 'on' WHERE phone_no = $2`,
-          [expMs, phoneNo]
+          [newExpiry, phoneNo]
         );
-        await propagateExpiry(user, expMs);
-        const daysLeft = Math.ceil((expMs - now) / (24 * 60 * 60 * 1000));
-        return sendJson(res, 200, {
-          success: true,
-          message: 'သက်တမ်း သတ်မှတ်ခြင်း အောင်မြင်ပါသည်',
-          expiresAt: expMs,
-          daysLeft: Math.max(0, daysLeft)
-        });
-      }
+        await propagateExpiryTx(client, user, newExpiry);
 
-      const extendDays = Number(days) || 30;
-      const currentExpiry = (Number(user.expires_at) && Number(user.expires_at) > now) ? Number(user.expires_at) : now;
-      const newExpiry = currentExpiry + (extendDays * 24 * 60 * 60 * 1000);
-      await pool.query(
-        `UPDATE users SET expires_at = $1, status = 'on' WHERE phone_no = $2`,
-        [newExpiry, phoneNo]
-      );
-      await propagateExpiry(user, newExpiry);
-
-      const daysLeft = Math.ceil((newExpiry - now) / (24 * 60 * 60 * 1000));
-      return sendJson(res, 200, {
-        success: true,
-        message: `အကောင့်ကို ${extendDays} ရက် သက်တမ်းတိုးပြီးပါပြီ (Subscription Extended)`,
-        expiresAt: newExpiry,
-        daysLeft: Math.max(0, daysLeft),
-        status: 'on'
+        const daysLeft = Math.ceil((newExpiry - now) / (24 * 60 * 60 * 1000));
+        return {
+          statusCode: 200,
+          payload: {
+            success: true,
+            message: `အကောင့်ကို ${extendDays} ရက် သက်တမ်းတိုးပြီးပါပြီ (Subscription Extended)`,
+            expiresAt: newExpiry,
+            daysLeft: Math.max(0, daysLeft),
+            status: 'on'
+          }
+        };
       });
+
+      return sendJson(res, renewOutcome.statusCode, renewOutcome.payload);
     }
 
     // Admin: Remove individual device, session, or orphan device login (POST /api/admin/device/remove)
@@ -4330,114 +4841,167 @@ const server = http.createServer(async (req, res) => {
       if (!adminAuth) return;
 
       const body = await parseJsonBody(req);
-      const { phoneNo, username, businessName, businessType, address, role, password, status, expiresAt, joinCode, adminPhone, maxDevices } = body;
-      const { rows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [phoneNo]);
-      const user = rows[0];
-      if (!user) {
-        return sendJson(res, 404, { success: false, message: 'အကောင့် ရှာမတွေ့ပါ' });
+      const {
+        phoneNo: rawPhoneNo,
+        username,
+        businessName,
+        businessType,
+        address,
+        role,
+        password,
+        status,
+        expiresAt,
+        joinCode,
+        adminPhone,
+        maxDevices
+      } = body || {};
+      const phoneNo = String(rawPhoneNo || '').trim();
+      if (!phoneNo) {
+        return sendJson(res, 400, { success: false, message: 'phoneNo လိုအပ်ပါသည်' });
       }
 
-      const now = Date.now();
-      let nextExpiry = expiresAt ? Number(expiresAt) : Number(user.expires_at);
-      const nextStatus = status || user.status;
-      if (nextStatus === 'on' && (!nextExpiry || nextExpiry <= now) && !expiresAt) {
-        nextExpiry = now + (30 * 24 * 60 * 60 * 1000);
+      const VALID_ROLES = new Set(['ADMIN', 'MANAGER', 'CASHIER']);
+      const VALID_STATUSES = new Set(['on', 'off', 'pending', 'expired']);
+      const normalizedRoleInput = role !== undefined && role !== null && String(role).trim() !== ''
+        ? String(role).trim().toUpperCase()
+        : null;
+      if (normalizedRoleInput && !VALID_ROLES.has(normalizedRoleInput)) {
+        return sendJson(res, 400, { success: false, message: 'role မမှန်ကန်ပါ (ADMIN, MANAGER, CASHIER)' });
       }
-      const nextRole = role || user.role;
-      const hasNewPass = password !== undefined && password !== null && String(password).trim().length > 0;
-      const nextPassHash = hasNewPass ? hashPassword(String(password).trim()) : user.password_hash;
+      const normalizedStatusInput = status !== undefined && status !== null && String(status).trim() !== ''
+        ? String(status).trim().toLowerCase()
+        : null;
+      if (normalizedStatusInput && !VALID_STATUSES.has(normalizedStatusInput)) {
+        return sendJson(res, 400, { success: false, message: 'status မမှန်ကန်ပါ (on, off, pending, expired)' });
+      }
+      const hasExpiresAt = expiresAt !== undefined && expiresAt !== null && expiresAt !== '';
+      const parsedExpiry = hasExpiresAt ? Number(expiresAt) : null;
+      if (hasExpiresAt && (!Number.isFinite(parsedExpiry) || parsedExpiry <= 0)) {
+        return sendJson(res, 400, { success: false, message: 'expiresAt timestamp မမှန်ကန်ပါ' });
+      }
 
-      const parsedMaxDevs = (maxDevices !== undefined && maxDevices !== null && maxDevices !== '')
-        ? parseInt(maxDevices, 10)
-        : getEffectiveMaxDevices(user);
-      const nextMaxDevices = (Number.isFinite(parsedMaxDevs) && parsedMaxDevs >= 1)
-        ? Math.min(50, parsedMaxDevs)
-        : getEffectiveMaxDevices(user);
+      const updatedUserRow = await withTransaction(async (client) => {
+        const { rows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 FOR UPDATE`, [phoneNo]);
+        const user = rows[0];
+        if (!user) return null;
 
-      let nextDevices = Array.isArray(user.devices) ? [...user.devices] : (user.device_id ? [user.device_id] : []);
-      let nextDeviceDetails = normalizeDeviceDetails(
-        user.device_details,
-        nextDevices,
-        user.device_id,
-        Number(user.last_login_at) || Number(user.created_at) || 0
-      );
-      let nextDeviceId = user.device_id || '';
-      if (nextDevices.length > nextMaxDevices) {
-        const ranked = [...nextDeviceDetails].sort(
-          (a, b) => (Number(b.lastSeenAt || b.lastLoginAt || 0) - Number(a.lastSeenAt || a.lastLoginAt || 0))
-        );
-        const keepSet = new Set(ranked.slice(0, nextMaxDevices).map(d => d.deviceId));
-        nextDevices = nextDevices.filter(id => keepSet.has(id)).slice(0, nextMaxDevices);
-        nextDeviceDetails = nextDeviceDetails.filter(d => keepSet.has(d.deviceId)).slice(0, nextMaxDevices);
-        if (nextDeviceId && !keepSet.has(nextDeviceId)) {
-          nextDeviceId = nextDevices[0] || '';
+        const now = Date.now();
+        let nextExpiry = parsedExpiry !== null ? Math.trunc(parsedExpiry) : Number(user.expires_at);
+        const nextStatus = normalizedStatusInput || user.status;
+        if (nextStatus === 'on' && (!nextExpiry || nextExpiry <= now) && !hasExpiresAt) {
+          nextExpiry = now + (30 * 24 * 60 * 60 * 1000);
         }
-        await pool.query(
-          `DELETE FROM user_sessions WHERE phone_no = $1 AND device_id <> '' AND NOT (device_id = ANY($2::text[]))`,
-          [phoneNo, nextDevices]
-        ).catch(() => {});
-      }
+        const nextRole = normalizedRoleInput || user.role;
+        const hasNewPass = password !== undefined && password !== null && String(password).trim().length > 0;
+        const nextPassHash = hasNewPass ? hashPassword(String(password).trim()) : user.password_hash;
 
-      const { rows: updatedRows } = await pool.query(
-        `UPDATE users SET
-          username = $1,
-          business_name = $2,
-          business_type = $3,
-          address = $4,
-          role = $5,
-          password_hash = $6,
-          status = $7,
-          expires_at = $8,
-          join_code = $9,
-          admin_phone = $10,
-          max_devices = $11,
-          devices = $12::jsonb,
-          device_details = $13::jsonb,
-          device_id = $14
-         WHERE phone_no = $15
-         RETURNING phone_no, username, business_name, business_type, address, role,
-                   device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
-                   status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices`,
-        [
-          username || user.username,
-          businessName !== undefined ? businessName : user.business_name,
-          businessType !== undefined ? businessType : user.business_type,
-          address !== undefined ? address : user.address,
-          nextRole,
-          nextPassHash,
-          nextStatus,
-          nextExpiry,
-          joinCode !== undefined ? joinCode : (user.join_code || ''),
-          adminPhone !== undefined ? adminPhone : (user.admin_phone || ''),
-          nextMaxDevices,
-          JSON.stringify(nextDevices),
-          JSON.stringify(nextDeviceDetails),
-          nextDeviceId,
-          phoneNo
-        ]
-      );
+        const parsedMaxDevs = (maxDevices !== undefined && maxDevices !== null && maxDevices !== '')
+          ? parseInt(maxDevices, 10)
+          : getEffectiveMaxDevices(user);
+        const nextMaxDevices = (Number.isFinite(parsedMaxDevs) && parsedMaxDevs >= 1)
+          ? Math.min(50, parsedMaxDevs)
+          : getEffectiveMaxDevices(user);
 
-      if ((nextRole || 'ADMIN').toUpperCase() === 'ADMIN') {
-        const { rows: mgrs } = await pool.query(
-          `SELECT phone_no FROM users WHERE role = 'MANAGER' AND admin_phone = $1`,
-          [phoneNo]
+        let nextDevices = Array.from(new Set(
+          (Array.isArray(user.devices) ? user.devices : (user.device_id ? [user.device_id] : []))
+            .map(d => String(d || '').trim())
+            .filter(Boolean)
+        ));
+        let nextDeviceDetails = normalizeDeviceDetails(
+          user.device_details,
+          nextDevices,
+          user.device_id,
+          Number(user.last_login_at) || Number(user.created_at) || 0
         );
-        const childAdmins = [phoneNo, ...mgrs.map(m => m.phone_no)];
-        await pool.query(
-          `UPDATE users SET expires_at = $1 WHERE role IN ('CASHIER', 'MANAGER') AND admin_phone = ANY($2::text[])`,
-          [nextExpiry, childAdmins]
+        let nextDeviceId = user.device_id || '';
+        if (nextDevices.length > nextMaxDevices) {
+          const ranked = [...nextDeviceDetails].sort(
+            (a, b) => (Number(b.lastSeenAt || b.lastLoginAt || 0) - Number(a.lastSeenAt || a.lastLoginAt || 0))
+          );
+          const keepSet = new Set(ranked.slice(0, nextMaxDevices).map(d => d.deviceId));
+          nextDevices = nextDevices.filter(id => keepSet.has(id)).slice(0, nextMaxDevices);
+          nextDeviceDetails = nextDeviceDetails.filter(d => keepSet.has(d.deviceId)).slice(0, nextMaxDevices);
+          if (nextDeviceId && !keepSet.has(nextDeviceId)) {
+            nextDeviceId = nextDevices[0] || '';
+          }
+          await client.query(
+            `DELETE FROM user_sessions WHERE phone_no = $1 AND device_id <> '' AND NOT (device_id = ANY($2::text[]))`,
+            [phoneNo, nextDevices]
+          );
+        }
+
+        const cleanUsername = username !== undefined && username !== null && String(username).trim()
+          ? String(username).trim()
+          : user.username;
+        const cleanJoinCode = joinCode !== undefined && joinCode !== null ? String(joinCode).trim() : (user.join_code || '');
+        const cleanAdminPhone = adminPhone !== undefined && adminPhone !== null ? String(adminPhone).trim() : (user.admin_phone || '');
+
+        const { rows: updatedRows } = await client.query(
+          `UPDATE users SET
+            username = $1,
+            business_name = $2,
+            business_type = $3,
+            address = $4,
+            role = $5,
+            password_hash = $6,
+            status = $7,
+            expires_at = $8,
+            join_code = $9,
+            admin_phone = $10,
+            max_devices = $11,
+            devices = $12::jsonb,
+            device_details = $13::jsonb,
+            device_id = $14
+           WHERE phone_no = $15
+           RETURNING phone_no, username, business_name, business_type, address, role,
+                     device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
+                     status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices`,
+          [
+            cleanUsername,
+            businessName !== undefined && businessName !== null ? String(businessName) : user.business_name,
+            businessType !== undefined && businessType !== null ? String(businessType) : user.business_type,
+            address !== undefined && address !== null ? String(address) : user.address,
+            nextRole,
+            nextPassHash,
+            nextStatus,
+            nextExpiry,
+            cleanJoinCode,
+            cleanAdminPhone,
+            nextMaxDevices,
+            JSON.stringify(nextDevices),
+            JSON.stringify(nextDeviceDetails),
+            nextDeviceId,
+            phoneNo
+          ]
         );
-      } else if ((nextRole || 'ADMIN').toUpperCase() === 'MANAGER') {
-        await pool.query(
-          `UPDATE users SET expires_at = $1 WHERE role = 'CASHIER' AND admin_phone = $2`,
-          [nextExpiry, phoneNo]
-        );
+
+        if ((nextRole || 'ADMIN').toUpperCase() === 'ADMIN') {
+          const { rows: mgrs } = await client.query(
+            `SELECT phone_no FROM users WHERE role = 'MANAGER' AND admin_phone = $1`,
+            [phoneNo]
+          );
+          const childAdmins = [phoneNo, ...mgrs.map(m => m.phone_no)];
+          await client.query(
+            `UPDATE users SET expires_at = $1 WHERE role IN ('CASHIER', 'MANAGER') AND admin_phone = ANY($2::text[])`,
+            [nextExpiry, childAdmins]
+          );
+        } else if ((nextRole || 'ADMIN').toUpperCase() === 'MANAGER') {
+          await client.query(
+            `UPDATE users SET expires_at = $1 WHERE role = 'CASHIER' AND admin_phone = $2`,
+            [nextExpiry, phoneNo]
+          );
+        }
+        return updatedRows[0];
+      });
+
+      if (!updatedUserRow) {
+        return sendJson(res, 404, { success: false, message: 'အကောင့် ရှာမတွေ့ပါ' });
       }
 
       return sendJson(res, 200, {
         success: true,
         message: 'အချက်အလက်များ အောင်မြင်စွာ ပြင်ဆင်ပြီးပါပြီ',
-        user: updatedRows[0]
+        user: updatedUserRow
       });
     }
 
@@ -4447,37 +5011,47 @@ const server = http.createServer(async (req, res) => {
       if (!adminAuth) return;
 
       const body = await parseJsonBody(req);
-      const { phoneNo, username, businessName, password, days, maxDevices } = body;
+      const { phoneNo: rawPhoneNo, username: rawUsername, businessName, password, days, maxDevices } = body || {};
+      const phoneNo = String(rawPhoneNo || '').trim();
+      const username = String(rawUsername || '').trim();
       if (!phoneNo || !username || !password) {
         return sendJson(res, 400, { success: false, message: 'ဖုန်းနံပါတ်၊ အမည် နှင့် Password ဖြည့်ပါ' });
       }
-
-      const existing = await pool.query(`SELECT phone_no FROM users WHERE phone_no = $1 LIMIT 1`, [phoneNo]);
-      if (existing.rows.length > 0) {
-        return sendJson(res, 409, { success: false, message: 'ဤဖုန်းနံပါတ်ဖြင့် အကောင့်ရှိပြီးသားဖြစ်ပါသည်' });
+      if (String(password).length < 6) {
+        return sendJson(res, 400, { success: false, message: 'စကားဝှက် (Password) သည် အနည်းဆုံး ၆ လုံး ရှိရပါမည်' });
       }
 
       const now = Date.now();
-      const trialDays = Number(days) || 7;
+      const parsedDays = Number(days);
+      const trialDays = (Number.isFinite(parsedDays) && parsedDays > 0) ? parsedDays : 7;
       const expiresAt = now + (trialDays * 24 * 60 * 60 * 1000);
       const parsedCreateMaxDevs = parseInt(maxDevices, 10);
       const createMaxDevices = (Number.isFinite(parsedCreateMaxDevs) && parsedCreateMaxDevs >= 1) ? Math.min(50, parsedCreateMaxDevs) : 5;
-      const { rows } = await pool.query(
-        `INSERT INTO users (
-          phone_no, username, business_name, business_type, address, role,
-          password_hash, device_id, devices, device_details, status, join_code, admin_phone,
-          created_at, expires_at, trial_days, max_devices
-        ) VALUES ($1,$2,$3,'','','ADMIN',$4,'','[]'::jsonb,'[]'::jsonb,'on','','',$5,$6,$7,$8)
-        RETURNING phone_no, username, business_name, business_type, address, role,
-                  device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
-                  status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices`,
-        [phoneNo, username, businessName || '', hashPassword(password), now, expiresAt, trialDays, createMaxDevices]
-      );
+
+      const createdUser = await withTransaction(async (client) => {
+        const { rows } = await client.query(
+          `INSERT INTO users (
+            phone_no, username, business_name, business_type, address, role,
+            password_hash, device_id, devices, device_details, status, join_code, admin_phone,
+            created_at, expires_at, trial_days, max_devices
+          ) VALUES ($1,$2,$3,'','','ADMIN',$4,'','[]'::jsonb,'[]'::jsonb,'on','','',$5,$6,$7,$8)
+          ON CONFLICT (phone_no) DO NOTHING
+          RETURNING phone_no, username, business_name, business_type, address, role,
+                    device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
+                    status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices`,
+          [phoneNo, username, String(businessName || ''), hashPassword(String(password)), now, expiresAt, trialDays, createMaxDevices]
+        );
+        return rows[0] || null;
+      });
+
+      if (!createdUser) {
+        return sendJson(res, 409, { success: false, message: 'ဤဖုန်းနံပါတ်ဖြင့် အကောင့်ရှိပြီးသားဖြစ်ပါသည်' });
+      }
 
       return sendJson(res, 200, {
         success: true,
         message: 'အကောင့်အသစ် အောင်မြင်စွာ ဖန်တီးပြီးပါပြီ',
-        user: rows[0]
+        user: createdUser
       });
     }
 
@@ -4487,53 +5061,90 @@ const server = http.createServer(async (req, res) => {
       if (!adminAuth) return;
 
       const body = await parseJsonBody(req);
-      const { adminPhone, phoneNo, username, password, status, joinCode } = body;
+      const { adminPhone: rawAdminPhone, phoneNo: rawPhoneNo, username: rawUsername, password, status, joinCode, maxDevices } = body || {};
+      const adminPhone = String(rawAdminPhone || '').trim();
+      const phoneNo = String(rawPhoneNo || '').trim();
+      const username = String(rawUsername || '').trim();
       if (!adminPhone || !phoneNo || !username || !password) {
         return sendJson(res, 400, { success: false, message: 'Admin ဖုန်း၊ Cashier ဖုန်း၊ အမည် နှင့် Password ဖြည့်ပါ' });
       }
-
-      const { rows: adminRows } = await pool.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [adminPhone]);
-      const adminUser = adminRows[0];
-      if (!adminUser) {
-        return sendJson(res, 404, { success: false, message: 'Main Admin အကောင့် ရှာမတွေ့ပါ' });
+      if (String(password).length < 6) {
+        return sendJson(res, 400, { success: false, message: 'စကားဝှက် (Password) သည် အနည်းဆုံး ၆ လုံး ရှိရပါမည်' });
       }
 
-      const existing = await pool.query(`SELECT phone_no FROM users WHERE phone_no = $1 LIMIT 1`, [phoneNo]);
-      if (existing.rows.length > 0) {
-        return sendJson(res, 409, { success: false, message: 'ဤဖုန်းနံပါတ်ဖြင့် အကောင့်ရှိပြီးသားဖြစ်ပါသည်' });
-      }
+      const parsedCashierMaxDevs = parseInt(maxDevices, 10);
+      const cashierMaxDevices = (Number.isFinite(parsedCashierMaxDevs) && parsedCashierMaxDevs >= 1) ? Math.min(50, parsedCashierMaxDevs) : 5;
+      const validStatuses = new Set(['on', 'off', 'pending', 'expired']);
+      const cleanStatus = status && validStatuses.has(String(status).trim().toLowerCase()) ? String(status).trim().toLowerCase() : 'on';
 
-      const now = Date.now();
-      const finalJoinCode = (joinCode && String(joinCode).trim()) || Math.floor(100000 + Math.random() * 900000).toString();
-      const { rows } = await pool.query(
-        `INSERT INTO users (
-          phone_no, username, business_name, business_type, address, role,
-          password_hash, device_id, devices, device_details, status, join_code, admin_phone,
-          created_at, expires_at, trial_days
-        ) VALUES ($1,$2,$3,$4,$5,'CASHIER',$6,'','[]'::jsonb,'[]'::jsonb,$7,$8,$9,$10,$11,$12)
-        RETURNING phone_no, username, business_name, business_type, address, role,
-                  device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
-                  status, join_code, admin_phone, created_at, expires_at, trial_days`,
-        [
-          phoneNo,
-          username,
-          adminUser.business_name || '',
-          adminUser.business_type || '',
-          adminUser.address || '',
-          hashPassword(password),
-          status || 'on',
-          finalJoinCode,
-          adminPhone,
-          now,
-          Number(adminUser.expires_at) || (now + SEVEN_DAYS_MS),
-          Number(adminUser.trial_days) || 7
-        ]
-      );
+      const outcome = await withTransaction(async (client) => {
+        const { rows: adminRows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [adminPhone]);
+        const adminUser = adminRows[0];
+        if (!adminUser) {
+          return { statusCode: 404, message: 'Main Admin အကောင့် ရှာမတွေ့ပါ' };
+        }
+        if (String(adminUser.role || 'ADMIN').trim().toUpperCase() === 'CASHIER') {
+          return { statusCode: 400, message: 'Cashier အကောင့်အောက်တွင် Cashier ထပ်မံဖန်တီး၍ မရပါ' };
+        }
+
+        let finalJoinCode = '';
+        let candidateCode = joinCode ? String(joinCode).trim() : '';
+        for (let attempt = 0; attempt < 15; attempt++) {
+          if (!/^\d{6}$/.test(candidateCode)) {
+            candidateCode = Math.floor(100000 + Math.random() * 900000).toString();
+          }
+          const dupCheck = await client.query(`SELECT 1 FROM users WHERE TRIM(join_code) = $1 LIMIT 1`, [candidateCode]);
+          if (dupCheck.rows.length === 0) {
+            finalJoinCode = candidateCode;
+            break;
+          }
+          candidateCode = '';
+        }
+        if (!finalJoinCode) {
+          finalJoinCode = Math.floor(100000 + Math.random() * 900000).toString();
+        }
+
+        const now = Date.now();
+        const { rows } = await client.query(
+          `INSERT INTO users (
+            phone_no, username, business_name, business_type, address, role,
+            password_hash, device_id, devices, device_details, status, join_code, admin_phone,
+            created_at, expires_at, trial_days, max_devices
+          ) VALUES ($1,$2,$3,$4,$5,'CASHIER',$6,'','[]'::jsonb,'[]'::jsonb,$7,$8,$9,$10,$11,$12,$13)
+          ON CONFLICT (phone_no) DO NOTHING
+          RETURNING phone_no, username, business_name, business_type, address, role,
+                    device_id, devices, device_details, last_login_at, last_login_device, last_login_model,
+                    status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices`,
+          [
+            phoneNo,
+            username,
+            adminUser.business_name || '',
+            adminUser.business_type || '',
+            adminUser.address || '',
+            hashPassword(String(password)),
+            cleanStatus,
+            finalJoinCode,
+            adminPhone,
+            now,
+            Number(adminUser.expires_at) || (now + SEVEN_DAYS_MS),
+            Number(adminUser.trial_days) || 7,
+            cashierMaxDevices
+          ]
+        );
+        if (rows.length === 0) {
+          return { statusCode: 409, message: 'ဤဖုန်းနံပါတ်ဖြင့် အကောင့်ရှိပြီးသားဖြစ်ပါသည်' };
+        }
+        return { statusCode: 200, cashier: rows[0] };
+      });
+
+      if (outcome.statusCode !== 200) {
+        return sendJson(res, outcome.statusCode, { success: false, message: outcome.message });
+      }
 
       return sendJson(res, 200, {
         success: true,
         message: 'Cashier အကောင့်အသစ် အောင်မြင်စွာ ဖန်တီးပြီးပါပြီ',
-        cashier: rows[0]
+        cashier: outcome.cashier
       });
     }
 
@@ -4911,17 +5522,59 @@ const server = http.createServer(async (req, res) => {
     // Helper: Insert cloud rows for a target phone (reused by Full Restore & Per-Account Restore)
     async function insertCloudDataRows(client, cloudData, overridePhone = null) {
       const pickPhone = (row) => overridePhone || row.user_phone;
+      const nowFallback = Date.now();
 
+      const productMap = new Map();
       for (const p of (cloudData.cloud_products || [])) {
         const up = pickPhone(p);
         if (!up || !p.product_key) continue;
         const restoredUnitPrices = normalizeUnitPrices(p.unit_prices !== undefined ? p.unit_prices : p.unitPrices);
+        const pIdRaw = p.product_id;
+        const pIdVal = (pIdRaw !== null && pIdRaw !== undefined && pIdRaw !== '' && !isNaN(Number(pIdRaw)))
+          ? Math.trunc(Number(pIdRaw))
+          : null;
+        productMap.set(`${up}\0${p.product_key}`, [
+          String(up),
+          String(p.product_key),
+          pIdVal,
+          String(p.name || ''),
+          String(p.group_name || ''),
+          Number(p.purchase_price) || 0,
+          Number(p.selling_price) || 0,
+          String(p.unit || ''),
+          String(p.note || ''),
+          p.track_stock !== false,
+          String(p.barcode || ''),
+          Math.trunc(Number(p.quantity) || 0),
+          Math.trunc(Number(p.initial_quantity !== undefined && p.initial_quantity !== null ? p.initial_quantity : p.quantity) || 0),
+          Math.trunc(Number(p.alert_quantity) || 0),
+          normalizeStoredImageUrl(p.image_uri || '', up),
+          Math.trunc(Number(p.expire_date !== undefined ? p.expire_date : p.expireDate) || 0),
+          Math.trunc(p.expire_alert_days !== undefined ? (Number(p.expire_alert_days) || 0) : (p.expireAlertDays !== undefined ? (Number(p.expireAlertDays) || 0) : 30)),
+          JSON.stringify(restoredUnitPrices),
+          Math.trunc(Number(p.updated_at) || nowFallback)
+        ]);
+      }
+      if (productMap.size > 0) {
+        const pRows = Array.from(productMap.values());
         await client.query(
           `INSERT INTO cloud_products (
             user_phone, product_key, product_id, name, group_name, purchase_price,
             selling_price, unit, note, track_stock, barcode, quantity,
             initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19)
+          )
+          SELECT t.user_phone, t.product_key, t.product_id, t.name, t.group_name, t.purchase_price,
+                 t.selling_price, t.unit, t.note, t.track_stock, t.barcode, t.quantity,
+                 t.initial_quantity, t.alert_quantity, t.image_uri, t.expire_date, t.expire_alert_days, t.unit_prices, t.updated_at
+          FROM unnest(
+            $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::double precision[],
+            $7::double precision[], $8::text[], $9::text[], $10::boolean[], $11::text[], $12::integer[],
+            $13::integer[], $14::integer[], $15::text[], $16::bigint[], $17::integer[], $18::jsonb[], $19::bigint[]
+          ) AS t(
+            user_phone, product_key, product_id, name, group_name, purchase_price,
+            selling_price, unit, note, track_stock, barcode, quantity,
+            initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
+          )
           ON CONFLICT (user_phone, product_key) DO UPDATE SET
             product_id = EXCLUDED.product_id, name = EXCLUDED.name, group_name = EXCLUDED.group_name,
             purchase_price = EXCLUDED.purchase_price, selling_price = EXCLUDED.selling_price,
@@ -4931,169 +5584,243 @@ const server = http.createServer(async (req, res) => {
             image_uri = EXCLUDED.image_uri, expire_date = EXCLUDED.expire_date,
             expire_alert_days = EXCLUDED.expire_alert_days,
             unit_prices = EXCLUDED.unit_prices, updated_at = EXCLUDED.updated_at`,
-          [
-            up, p.product_key, p.product_id !== null && p.product_id !== undefined ? Number(p.product_id) : null,
-            p.name || '', p.group_name || '', Number(p.purchase_price) || 0, Number(p.selling_price) || 0,
-            p.unit || '', p.note || '', p.track_stock !== false, p.barcode || '',
-            Number(p.quantity) || 0,
-            Number(p.initial_quantity !== undefined && p.initial_quantity !== null ? p.initial_quantity : p.quantity) || 0,
-            Number(p.alert_quantity) || 0, normalizeStoredImageUrl(p.image_uri || '', up),
-            Number(p.expire_date !== undefined ? p.expire_date : p.expireDate) || 0,
-            p.expire_alert_days !== undefined ? (Number(p.expire_alert_days) || 0) : (p.expireAlertDays !== undefined ? (Number(p.expireAlertDays) || 0) : 30),
-            JSON.stringify(restoredUnitPrices), Number(p.updated_at) || Date.now()
-          ]
+          Array.from({ length: 19 }, (_, idx) => pRows.map(r => r[idx]))
         );
       }
 
+      const voucherRows = [];
       for (const v of (cloudData.cloud_vouchers || [])) {
         const up = pickPhone(v);
-        if (!up || !v.receipt_no) continue;
-        await client.query(
-          `INSERT INTO cloud_vouchers (
-            user_phone, receipt_no, timestamp, cashier_name, total_amount, total_items,
-            customer_name, payment_method, is_completed, is_purchase, paid_amount,
-            change_amount, balance_amount, discount, fee, note
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-          ON CONFLICT (user_phone, receipt_no) DO UPDATE SET
-            timestamp = EXCLUDED.timestamp, cashier_name = EXCLUDED.cashier_name,
-            total_amount = EXCLUDED.total_amount, total_items = EXCLUDED.total_items,
-            customer_name = EXCLUDED.customer_name, payment_method = EXCLUDED.payment_method,
-            is_completed = EXCLUDED.is_completed, is_purchase = EXCLUDED.is_purchase,
-            paid_amount = EXCLUDED.paid_amount, change_amount = EXCLUDED.change_amount,
-            balance_amount = EXCLUDED.balance_amount, discount = EXCLUDED.discount,
-            fee = EXCLUDED.fee, note = EXCLUDED.note`,
-          [
-            up, v.receipt_no, Number(v.timestamp) || Date.now(), v.cashier_name || '',
-            Number(v.total_amount) || 0, Number(v.total_items) || 0,
-            v.customer_name || 'Not Register', v.payment_method || 'CASH',
-            v.is_completed !== false, Boolean(v.is_purchase),
-            Number(v.paid_amount) || 0, Number(v.change_amount) || 0,
-            Number(v.balance_amount) || 0, Number(v.discount) || 0, Number(v.fee) || 0,
-            v.note || ''
-          ]
-        );
+        const rNo = v.receipt_no || v.receiptNo;
+        if (!up || !rNo) continue;
+        voucherRows.push({
+          userPhone: String(up),
+          receiptNo: String(rNo),
+          timestamp: Math.trunc(Number(v.timestamp) || nowFallback),
+          cashierName: v.cashier_name || '',
+          totalAmount: Number(v.total_amount) || 0,
+          totalItems: Math.trunc(Number(v.total_items) || 0),
+          customerName: v.customer_name || 'Not Register',
+          paymentMethod: v.payment_method || 'CASH',
+          isCompleted: v.is_completed !== false,
+          isPurchase: Boolean(v.is_purchase),
+          paidAmount: Number(v.paid_amount) || 0,
+          changeAmount: Number(v.change_amount) || 0,
+          balanceAmount: Number(v.balance_amount) || 0,
+          discount: Number(v.discount) || 0,
+          fee: Number(v.fee) || 0,
+          note: v.note || ''
+        });
+      }
+      if (voucherRows.length > 0) {
+        await upsertVouchersBatch(client, voucherRows);
       }
 
+      const voucherItemRows = [];
       for (const vi of (cloudData.cloud_voucher_items || [])) {
         const up = pickPhone(vi);
         if (!up || !vi.voucher_id) continue;
-        const uName = String(vi.unit_name !== undefined ? vi.unit_name : (vi.unitName || '')).trim();
-        const rawFactor = vi.conversion_factor !== undefined ? vi.conversion_factor : vi.conversionFactor;
-        const factor = Math.max(1, parseInt(rawFactor, 10) || 1);
-        const pKey = String(vi.product_key !== undefined ? vi.product_key : (vi.productKey || '')).trim();
-        await client.query(
-          `INSERT INTO cloud_voucher_items (
-            user_phone, voucher_id, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor, product_key
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [
-            up, vi.voucher_id, Number(vi.product_id) || 0, vi.product_name || '',
-            Number(vi.quantity) || 1, Number(vi.purchase_price) || 0, Number(vi.selling_price) || 0,
-            uName, factor, pKey
-          ]
-        );
+        voucherItemRows.push({
+          userPhone: String(up),
+          voucherId: String(vi.voucher_id),
+          productId: vi.product_id,
+          productName: vi.product_name || '',
+          quantity: vi.quantity,
+          purchasePrice: vi.purchase_price,
+          sellingPrice: vi.selling_price,
+          unitName: vi.unit_name !== undefined ? vi.unit_name : (vi.unitName || ''),
+          conversionFactor: vi.conversion_factor !== undefined ? vi.conversion_factor : vi.conversionFactor,
+          productKey: vi.product_key !== undefined ? vi.product_key : (vi.productKey || '')
+        });
+      }
+      if (voucherItemRows.length > 0) {
+        await insertVoucherItemsBatch(client, voucherItemRows);
       }
 
+      const custRows = [];
       for (const c of (cloudData.cloud_customers || [])) {
         const up = pickPhone(c);
         if (!up || !c.name) continue;
+        custRows.push([String(up), String(c.name), Math.trunc(Number(c.customer_id) || 0), String(c.phone || ''), String(c.address || ''), String(c.note || '')]);
+      }
+      if (custRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_customers (user_phone, name, customer_id, phone, address, note)
-           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
-          [up, c.name, Number(c.customer_id) || 0, c.phone || '', c.address || '', c.note || '']
+           SELECT t.user_phone, t.name, t.customer_id, t.phone, t.address, t.note
+           FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[])
+             AS t(user_phone, name, customer_id, phone, address, note)
+           ON CONFLICT DO NOTHING`,
+          Array.from({ length: 6 }, (_, idx) => custRows.map(r => r[idx]))
         );
       }
 
+      const supRows = [];
       for (const s of (cloudData.cloud_suppliers || [])) {
         const up = pickPhone(s);
         if (!up || !s.name) continue;
+        supRows.push([String(up), String(s.name), Math.trunc(Number(s.supplier_id) || 0), String(s.phone || ''), String(s.address || ''), String(s.note || '')]);
+      }
+      if (supRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_suppliers (user_phone, name, supplier_id, phone, address, note)
-           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
-          [up, s.name, Number(s.supplier_id) || 0, s.phone || '', s.address || '', s.note || '']
+           SELECT t.user_phone, t.name, t.supplier_id, t.phone, t.address, t.note
+           FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[])
+             AS t(user_phone, name, supplier_id, phone, address, note)
+           ON CONFLICT DO NOTHING`,
+          Array.from({ length: 6 }, (_, idx) => supRows.map(r => r[idx]))
         );
       }
 
+      const groupRows = [];
       for (const g of (cloudData.cloud_product_groups || [])) {
         const up = pickPhone(g);
         if (!up || !g.name) continue;
+        groupRows.push([String(up), String(g.name)]);
+      }
+      if (groupRows.length > 0) {
         await client.query(
-          `INSERT INTO cloud_product_groups (user_phone, name) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-          [up, g.name]
+          `INSERT INTO cloud_product_groups (user_phone, name)
+           SELECT t.user_phone, t.name
+           FROM unnest($1::text[], $2::text[]) AS t(user_phone, name)
+           ON CONFLICT DO NOTHING`,
+          [groupRows.map(r => r[0]), groupRows.map(r => r[1])]
         );
       }
 
+      const unitRows = [];
       for (const u of (cloudData.cloud_product_units || [])) {
         const up = pickPhone(u);
         if (!up || !u.name) continue;
+        unitRows.push([String(up), String(u.name)]);
+      }
+      if (unitRows.length > 0) {
         await client.query(
-          `INSERT INTO cloud_product_units (user_phone, name) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-          [up, u.name]
+          `INSERT INTO cloud_product_units (user_phone, name)
+           SELECT t.user_phone, t.name
+           FROM unnest($1::text[], $2::text[]) AS t(user_phone, name)
+           ON CONFLICT DO NOTHING`,
+          [unitRows.map(r => r[0]), unitRows.map(r => r[1])]
         );
       }
 
+      const payRows = [];
       for (const pm of (cloudData.cloud_payments || [])) {
         const up = pickPhone(pm);
         if (!up || !pm.method) continue;
+        payRows.push([String(up), String(pm.method), Number(pm.amount) || 0, Math.trunc(Number(pm.date) || 0)]);
+      }
+      if (payRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_payments (user_phone, method, amount, date)
-           VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-          [up, pm.method, Number(pm.amount) || 0, Number(pm.date) || 0]
+           SELECT t.user_phone, t.method, t.amount, t.date
+           FROM unnest($1::text[], $2::text[], $3::double precision[], $4::bigint[])
+             AS t(user_phone, method, amount, date)
+           ON CONFLICT DO NOTHING`,
+          Array.from({ length: 4 }, (_, idx) => payRows.map(r => r[idx]))
         );
       }
 
+      const expCatRows = [];
       for (const ec of (cloudData.cloud_expense_categories || [])) {
         const up = pickPhone(ec);
         if (!up || !ec.name) continue;
+        expCatRows.push([String(up), String(ec.name), String(ec.icon_name || 'ShoppingCart')]);
+      }
+      if (expCatRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_expense_categories (user_phone, name, icon_name)
-           VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-          [up, ec.name, ec.icon_name || 'ShoppingCart']
+           SELECT t.user_phone, t.name, t.icon_name
+           FROM unnest($1::text[], $2::text[], $3::text[]) AS t(user_phone, name, icon_name)
+           ON CONFLICT DO NOTHING`,
+          Array.from({ length: 3 }, (_, idx) => expCatRows.map(r => r[idx]))
         );
       }
 
+      const expRows = [];
       for (const ex of (cloudData.cloud_expenses || [])) {
         const up = pickPhone(ex);
         if (!up) continue;
+        expRows.push([
+          String(up),
+          String(ex.category_name || ''),
+          String(ex.description || ''),
+          Number(ex.amount) || 0,
+          String(ex.payment_method || 'CASH'),
+          String(ex.note || ''),
+          Math.trunc(Number(ex.timestamp) || nowFallback),
+          String(ex.date_string || ''),
+          String(ex.time_string || '')
+        ]);
+      }
+      if (expRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_expenses (
             user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-          [
-            up, ex.category_name || '', ex.description || '', Number(ex.amount) || 0,
-            ex.payment_method || 'CASH', ex.note || '', Number(ex.timestamp) || Date.now(),
-            ex.date_string || '', ex.time_string || ''
-          ]
+          )
+          SELECT t.user_phone, t.category_name, t.description, t.amount, t.payment_method, t.note, t.timestamp, t.date_string, t.time_string
+          FROM unnest(
+            $1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[], $6::text[], $7::bigint[], $8::text[], $9::text[]
+          ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string)`,
+          Array.from({ length: 9 }, (_, idx) => expRows.map(r => r[idx]))
         );
       }
 
+      const adjRows = [];
       for (const sa of (cloudData.cloud_stock_adjustments || [])) {
         const up = pickPhone(sa);
         if (!up) continue;
+        adjRows.push([
+          String(up),
+          String(sa.product_key !== undefined ? sa.product_key : (sa.productKey || '')).trim(),
+          Math.trunc(Number(sa.product_id) || 0),
+          String(sa.product_name || ''),
+          String(sa.adjustment_type || 'STOCK_OUT'),
+          String(sa.reason_title || ''),
+          String(sa.description || ''),
+          Math.trunc(Number(sa.quantity) || 0),
+          Math.trunc(Number(sa.before_quantity) || 0),
+          Math.trunc(Number(sa.after_quantity) || 0),
+          Math.trunc(Number(sa.timestamp) || nowFallback),
+          String(sa.adjusted_by || '')
+        ]);
+      }
+      if (adjRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_stock_adjustments (
             user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
             description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-          [
-            up, String(sa.product_key !== undefined ? sa.product_key : (sa.productKey || '')).trim(),
-            Number(sa.product_id) || 0, sa.product_name || '', sa.adjustment_type || 'STOCK_OUT',
-            sa.reason_title || '', sa.description || '', Number(sa.quantity) || 0,
-            Number(sa.before_quantity) || 0, Number(sa.after_quantity) || 0,
-            Number(sa.timestamp) || Date.now(), sa.adjusted_by || ''
-          ]
+          )
+          SELECT t.user_phone, t.product_key, t.product_id, t.product_name, t.adjustment_type, t.reason_title,
+                 t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by
+          FROM unnest(
+            $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[],
+            $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[]
+          ) AS t(
+            user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
+            description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+          )`,
+          Array.from({ length: 12 }, (_, idx) => adjRows.map(r => r[idx]))
         );
       }
 
+      const delRows = [];
       for (const de of (cloudData.cloud_deleted_entities || [])) {
         const up = pickPhone(de);
         if (!up || !de.entity_type || !de.entity_key) continue;
+        delRows.push([String(up), String(de.entity_type), String(de.entity_key), Math.trunc(Number(de.deleted_at) || 0)]);
+      }
+      if (delRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-           VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-          [up, de.entity_type, de.entity_key, Number(de.deleted_at) || 0]
+           SELECT t.user_phone, t.entity_type, t.entity_key, t.deleted_at
+           FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
+             AS t(user_phone, entity_type, entity_key, deleted_at)
+           ON CONFLICT DO NOTHING`,
+          Array.from({ length: 4 }, (_, idx) => delRows.map(r => r[idx]))
         );
       }
 
+      const imgMap = new Map();
       for (const img of (cloudData.cloud_product_images || [])) {
         const up = pickPhone(img);
         const cleanId = sanitizeImageFileName(img.image_id);
@@ -5106,9 +5833,23 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const imgUrl = buildProductImageUrl(up, cleanId);
+        imgMap.set(cleanId, [
+          cleanId,
+          String(up),
+          String(img.mime_type || guessImageMime(cleanId)),
+          `${folder}/${cleanId}`,
+          imgUrl,
+          Math.trunc(Number(img.size_bytes) || 0),
+          Math.trunc(Number(img.updated_at) || nowFallback)
+        ]);
+      }
+      if (imgMap.size > 0) {
+        const iRows = Array.from(imgMap.values());
         await client.query(
           `INSERT INTO cloud_product_images (image_id, user_phone, mime_type, file_name, image_url, image_data, size_bytes, updated_at)
-           VALUES ($1,$2,$3,$4,$5,NULL,$6,$7)
+           SELECT t.image_id, t.user_phone, t.mime_type, t.file_name, t.image_url, NULL::bytea, t.size_bytes, t.updated_at
+           FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::integer[], $7::bigint[])
+             AS t(image_id, user_phone, mime_type, file_name, image_url, size_bytes, updated_at)
            ON CONFLICT (image_id) DO UPDATE SET
              user_phone = EXCLUDED.user_phone,
              mime_type = EXCLUDED.mime_type,
@@ -5117,9 +5858,11 @@ const server = http.createServer(async (req, res) => {
              image_data = NULL,
              size_bytes = EXCLUDED.size_bytes,
              updated_at = EXCLUDED.updated_at`,
-          [cleanId, up, img.mime_type || guessImageMime(cleanId), `${folder}/${cleanId}`, imgUrl, Number(img.size_bytes) || 0, Number(img.updated_at) || Date.now()]
+          Array.from({ length: 7 }, (_, idx) => iRows.map(r => r[idx]))
         );
       }
+
+      await resetCloudSerialSequences(client);
     }
 
     // Admin: Restore FULL Database Backup JSON (POST /api/admin/restore/all)
@@ -5129,7 +5872,14 @@ const server = http.createServer(async (req, res) => {
 
       const body = await parseJsonBody(req);
       const backup = body?.backup || body;
-      if (!backup || backup.backupVersion !== 'UN_POS_FULL_BACKUP_V1' || !Array.isArray(backup.users) || !backup.cloudData) {
+      if (
+        !backup ||
+        backup.backupVersion !== 'UN_POS_FULL_BACKUP_V1' ||
+        !Array.isArray(backup.users) ||
+        !backup.cloudData ||
+        typeof backup.cloudData !== 'object' ||
+        Array.isArray(backup.cloudData)
+      ) {
         return sendJson(res, 400, { success: false, message: 'Backup ဖိုင် Format မှားယွင်းနေပါသည် (Invalid UN_POS_FULL_BACKUP_V1 file)' });
       }
       const missingPassUser = backup.users.find(u => u && u.phone_no && !String(u.password_hash || '').trim());
@@ -5145,46 +5895,88 @@ const server = http.createServer(async (req, res) => {
         }
         await client.query(`DELETE FROM users`);
 
+        const userMap = new Map();
         for (const u of backup.users) {
-          if (!u.phone_no) continue;
+          if (!u || !u.phone_no) continue;
           const devicesJson = JSON.stringify(Array.isArray(u.devices) ? u.devices : []);
           const detailsJson = JSON.stringify(Array.isArray(u.device_details) ? u.device_details : []);
           const passVal = String(u.password_hash).trim();
+          userMap.set(String(u.phone_no), [
+            String(u.phone_no),
+            String(u.username || 'User'),
+            String(u.business_name || ''),
+            String(u.business_type || ''),
+            String(u.address || ''),
+            String(u.role || 'ADMIN'),
+            passVal,
+            String(u.device_id || ''),
+            devicesJson,
+            detailsJson,
+            Math.trunc(Number(u.last_login_at) || 0),
+            String(u.last_login_device || ''),
+            String(u.last_login_model || ''),
+            String(u.status || 'on'),
+            String(u.join_code || ''),
+            String(u.admin_phone || ''),
+            Math.trunc(Number(u.created_at) || now),
+            Math.trunc(Number(u.expires_at) || (now + SEVEN_DAYS_MS)),
+            Math.trunc(Number(u.trial_days) || 7),
+            Math.trunc(getEffectiveMaxDevices(u))
+          ]);
+        }
+        if (userMap.size > 0) {
+          const uRows = Array.from(userMap.values());
           await client.query(
             `INSERT INTO users (
               phone_no, username, business_name, business_type, address, role,
               password_hash, device_id, devices, device_details,
               last_login_at, last_login_device, last_login_model,
               status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
-            [
-              u.phone_no, u.username || 'User', u.business_name || '', u.business_type || '',
-              u.address || '', u.role || 'ADMIN', passVal, u.device_id || '',
-              devicesJson, detailsJson, Number(u.last_login_at) || 0,
-              u.last_login_device || '', u.last_login_model || '',
-              u.status || 'on', u.join_code || '', u.admin_phone || '',
-              Number(u.created_at) || now, Number(u.expires_at) || (now + SEVEN_DAYS_MS),
-              Number(u.trial_days) || 7, getEffectiveMaxDevices(u)
-            ]
+            )
+            SELECT t.phone_no, t.username, t.business_name, t.business_type, t.address, t.role,
+                   t.password_hash, t.device_id, t.devices, t.device_details,
+                   t.last_login_at, t.last_login_device, t.last_login_model,
+                   t.status, t.join_code, t.admin_phone, t.created_at, t.expires_at, t.trial_days, t.max_devices
+            FROM unnest(
+              $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+              $7::text[], $8::text[], $9::jsonb[], $10::jsonb[],
+              $11::bigint[], $12::text[], $13::text[],
+              $14::text[], $15::text[], $16::text[], $17::bigint[], $18::bigint[], $19::integer[], $20::integer[]
+            ) AS t(
+              phone_no, username, business_name, business_type, address, role,
+              password_hash, device_id, devices, device_details,
+              last_login_at, last_login_device, last_login_model,
+              status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
+            )`,
+            Array.from({ length: 20 }, (_, idx) => uRows.map(r => r[idx]))
           );
         }
 
         if (Array.isArray(backup.appSettings)) {
+          const stMap = new Map();
           for (const st of backup.appSettings) {
-            if (!st.key || st.key === 'admin_password') continue;
+            if (!st || !st.key || st.key === 'admin_password') continue;
+            stMap.set(String(st.key), [String(st.key), String(st.value || ''), Math.trunc(Number(st.updated_at) || now)]);
+          }
+          if (stMap.size > 0) {
+            const stRows = Array.from(stMap.values());
             await client.query(
-              `INSERT INTO app_settings (key, value, updated_at) VALUES ($1,$2,$3)
+              `INSERT INTO app_settings (key, value, updated_at)
+               SELECT t.key, t.value, t.updated_at
+               FROM unnest($1::text[], $2::text[], $3::bigint[]) AS t(key, value, updated_at)
                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-              [st.key, String(st.value || ''), Number(st.updated_at) || now]
+              [stRows.map(r => r[0]), stRows.map(r => r[1]), stRows.map(r => r[2])]
             );
           }
         }
 
         await insertCloudDataRows(client, backup.cloudData, null);
 
-        const adminPhones = backup.users
-          .filter(u => u.phone_no && (u.role || 'ADMIN').toUpperCase() !== 'CASHIER')
-          .map(u => u.phone_no);
+        const adminPhones = [...new Set(
+          backup.users
+            .filter(u => u && u.phone_no && String(u.role || 'ADMIN').toUpperCase() !== 'CASHIER')
+            .map(u => String(u.phone_no))
+        )];
         for (const ap of adminPhones) {
           await recalculateUserProductStock(client, ap);
         }
@@ -5313,7 +6105,13 @@ const server = http.createServer(async (req, res) => {
 
       const body = await parseJsonBody(req);
       const backup = body?.backup || body;
-      if (!backup || backup.backupVersion !== 'UN_POS_ACCOUNT_BACKUP_V1' || !backup.cloudData) {
+      if (
+        !backup ||
+        backup.backupVersion !== 'UN_POS_ACCOUNT_BACKUP_V1' ||
+        !backup.cloudData ||
+        typeof backup.cloudData !== 'object' ||
+        Array.isArray(backup.cloudData)
+      ) {
         return sendJson(res, 400, { success: false, message: 'Account Backup ဖိုင် Format မှားယွင်းနေပါသည် (Invalid UN_POS_ACCOUNT_BACKUP_V1 file)' });
       }
 
@@ -5332,7 +6130,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (includeCashiers && Array.isArray(backup.cashiers)) {
         for (const c of backup.cashiers) {
-          if (!c.phone_no || c.phone_no === targetPhone) continue;
+          if (!c || !c.phone_no || c.phone_no === targetPhone) continue;
           const { rows: cPre } = await pool.query(`SELECT 1 FROM users WHERE phone_no = $1 LIMIT 1`, [c.phone_no]);
           if (cPre.length === 0 && !String(c.password_hash || '').trim()) {
             return sendJson(res, 400, { success: false, message: `Account Backup ဖိုင်ထဲတွင် Cashier (${c.phone_no}) Password Hash မပါဝင်ပါ` });
@@ -5376,7 +6174,7 @@ const server = http.createServer(async (req, res) => {
 
         if (includeCashiers && Array.isArray(backup.cashiers) && backup.cashiers.length > 0) {
           for (const c of backup.cashiers) {
-            if (!c.phone_no || c.phone_no === targetPhone) continue;
+            if (!c || !c.phone_no || c.phone_no === targetPhone) continue;
             const { rows: cExist } = await client.query(`SELECT phone_no, admin_phone FROM users WHERE phone_no = $1 LIMIT 1`, [c.phone_no]);
             if (cExist.length === 0) {
               await client.query(
@@ -5499,8 +6297,7 @@ const server = http.createServer(async (req, res) => {
       for (const u of hierarchy.allUsers) {
         if (!hierarchy.validPhonesSet.has(u.phone_no)) {
           const entry = ensureOrphanEntry(u.phone_no);
-          const { rows: uFull } = await pool.query(`SELECT devices, device_id FROM users WHERE phone_no = $1 LIMIT 1`, [u.phone_no]);
-          const devArr = Array.isArray(uFull[0]?.devices) ? uFull[0].devices : (uFull[0]?.device_id ? [uFull[0].device_id] : []);
+          const devArr = Array.isArray(u.devices) ? u.devices : (u.device_id ? [u.device_id] : []);
           entry.devices = Math.max(entry.devices, devArr.length);
           orphanSubAccounts.push({
             phone_no: u.phone_no,
@@ -5905,7 +6702,7 @@ const server = http.createServer(async (req, res) => {
           parsedImg = parseCompressedImagePayload(targetPhone, body.imageBase64, body.mimeType || 'image/jpeg');
         } catch (imgErr) {
           if (!imgErr?.isValidationError) {
-            console.error('[ADMIN IMAGE PARSE ERROR]', imgErr && imgErr.stack ? imgErr.stack : imgErr);
+            console.error('[ADMIN IMAGE PARSE ERROR]', formatSafeError(imgErr));
           }
           return sendJson(res, 400, { success: false, message: imgErr?.isValidationError ? imgErr.message : 'Invalid image payload' });
         }
@@ -6049,16 +6846,76 @@ const server = http.createServer(async (req, res) => {
       let count = 0;
       await withTransaction(async (client) => {
         await acquireVoucherSyncLock(client, userPhone);
-        const syncedReceiptNos = [];
+        const now = Date.now();
+        const syncedReceiptSet = new Set();
+        const voucherRows = [];
+        const itemsByVoucherId = new Map();
+
         for (const entry of vouchers) {
-          const v = entry.voucher || entry;
-          const items = entry.items || [];
-          if (await upsertVoucherAndItems(client, userPhone, v, items)) {
-            count++;
-            const rNo = v.receiptNo || v.receipt_no;
-            if (rNo) syncedReceiptNos.push(String(rNo));
+          const v = entry?.voucher || entry;
+          if (!v) continue;
+          const rNo = v.receiptNo || v.receipt_no;
+          if (!rNo) continue;
+          const rNoStr = String(rNo);
+          count++;
+          syncedReceiptSet.add(rNoStr);
+          voucherRows.push({
+            userPhone,
+            receiptNo: rNoStr,
+            timestamp: Math.trunc(Number(v.timestamp) || now),
+            cashierName: v.cashierName || v.cashier_name || 'Cashier',
+            totalAmount: Number(v.totalAmount !== undefined ? v.totalAmount : v.total_amount) || 0,
+            totalItems: Math.trunc(Number(v.totalItems !== undefined ? v.totalItems : v.total_items) || 0),
+            customerName: v.customerName || v.customer_name || 'Not Register',
+            paymentMethod: v.paymentMethod || v.payment_method || 'CASH',
+            isCompleted: (v.isCompleted === undefined && v.is_completed === undefined)
+              ? true
+              : (v.isCompleted === true || v.isCompleted === 1 || v.is_completed === 1),
+            isPurchase: (v.isPurchase === true || v.isPurchase === 1 || v.is_purchase === 1),
+            paidAmount: Number(v.paidAmount !== undefined ? v.paidAmount : v.paid_amount) || 0,
+            changeAmount: Number(v.changeAmount !== undefined ? v.changeAmount : v.change_amount) || 0,
+            balanceAmount: Number(v.balanceAmount !== undefined ? v.balanceAmount : v.balance_amount) || 0,
+            discount: Number(v.discount) || 0,
+            fee: Number(v.fee) || 0,
+            note: v.note || ''
+          });
+          if (Array.isArray(entry?.items)) {
+            itemsByVoucherId.set(rNoStr, entry.items);
           }
         }
+
+        if (voucherRows.length > 0) {
+          await upsertVouchersBatch(client, voucherRows);
+        }
+        const replaceVoucherIds = Array.from(itemsByVoucherId.keys());
+        if (replaceVoucherIds.length > 0) {
+          await client.query(
+            `DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
+            [userPhone, replaceVoucherIds]
+          );
+          const batchItemRows = [];
+          for (const [rNoStr, itemsList] of itemsByVoucherId.entries()) {
+            for (const it of itemsList) {
+              batchItemRows.push({
+                userPhone,
+                voucherId: rNoStr,
+                productId: it.productId !== undefined ? it.productId : it.product_id,
+                productName: it.productName || it.product_name || '',
+                quantity: it.quantity,
+                purchasePrice: it.purchasePrice !== undefined ? it.purchasePrice : it.purchase_price,
+                sellingPrice: it.sellingPrice !== undefined ? it.sellingPrice : it.selling_price,
+                unitName: it.unitName !== undefined ? it.unitName : (it.unit_name || ''),
+                conversionFactor: it.conversionFactor !== undefined ? it.conversionFactor : it.conversion_factor,
+                productKey: it.productKey !== undefined ? it.productKey : (it.product_key || '')
+              });
+            }
+          }
+          if (batchItemRows.length > 0) {
+            await insertVoucherItemsBatch(client, batchItemRows);
+          }
+        }
+
+        const syncedReceiptNos = Array.from(syncedReceiptSet);
         if (syncedReceiptNos.length > 0) {
           await client.query(
             `DELETE FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'voucher' AND entity_key = ANY($2::text[])`,
@@ -6141,7 +6998,7 @@ const server = http.createServer(async (req, res) => {
         parsedImg = parseCompressedImagePayload(userPhone, body?.imageBase64, body?.mimeType || 'image/jpeg');
       } catch (imgErr) {
         if (!imgErr?.isValidationError) {
-          console.error('[SYNC IMAGE PARSE ERROR]', imgErr && imgErr.stack ? imgErr.stack : imgErr);
+          console.error('[SYNC IMAGE PARSE ERROR]', formatSafeError(imgErr));
         }
         return sendJson(res, 400, { success: false, message: imgErr?.isValidationError ? imgErr.message : 'Invalid image payload' });
       }
@@ -6150,29 +7007,27 @@ const server = http.createServer(async (req, res) => {
       const accountFolder = sanitizeAccountFolder(userPhone);
       const imageUrl = buildProductImageUrl(userPhone, parsedImg.imageId);
 
-      // Delete old image on VPS first BEFORE saving the new image if previousImageUri differs
-      if (previousImageUri) {
-        const normalizedPrev = normalizeStoredImageUrl(previousImageUri, userPhone);
-        if (normalizedPrev && normalizedPrev !== imageUrl) {
-          await withTransaction(async (client) => {
+      await withTransaction(async (client) => {
+        saveProductImageToDisk(parsedImg.imageId, parsedImg.buffer, userPhone);
+        await client.query(
+          `INSERT INTO cloud_product_images (image_id, user_phone, mime_type, file_name, image_url, image_data, size_bytes, updated_at)
+           VALUES ($1,$2,$3,$4,$5,NULL,$6,$7)
+           ON CONFLICT (image_id) DO UPDATE SET
+             mime_type = EXCLUDED.mime_type,
+             file_name = EXCLUDED.file_name,
+             image_url = EXCLUDED.image_url,
+             image_data = NULL,
+             size_bytes = EXCLUDED.size_bytes,
+             updated_at = EXCLUDED.updated_at`,
+          [parsedImg.imageId, userPhone, parsedImg.cleanMime, `${accountFolder}/${parsedImg.imageId}`, imageUrl, parsedImg.sizeBytes, now]
+        );
+        if (previousImageUri) {
+          const normalizedPrev = normalizeStoredImageUrl(previousImageUri, userPhone);
+          if (normalizedPrev && normalizedPrev !== imageUrl) {
             await deleteUnusedProductImageFile(client, previousImageUri, userPhone, productId, productName, productKey);
-          });
+          }
         }
-      }
-
-      saveProductImageToDisk(parsedImg.imageId, parsedImg.buffer, userPhone);
-      await pool.query(
-        `INSERT INTO cloud_product_images (image_id, user_phone, mime_type, file_name, image_url, image_data, size_bytes, updated_at)
-         VALUES ($1,$2,$3,$4,$5,NULL,$6,$7)
-         ON CONFLICT (image_id) DO UPDATE SET
-           mime_type = EXCLUDED.mime_type,
-           file_name = EXCLUDED.file_name,
-           image_url = EXCLUDED.image_url,
-           image_data = NULL,
-           size_bytes = EXCLUDED.size_bytes,
-           updated_at = EXCLUDED.updated_at`,
-        [parsedImg.imageId, userPhone, parsedImg.cleanMime, `${accountFolder}/${parsedImg.imageId}`, imageUrl, parsedImg.sizeBytes, now]
-      );
+      });
 
       return sendJson(res, 200, {
         success: true,
@@ -6199,6 +7054,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, userPhone);
         await deduplicateUserCloudProducts(client, userPhone);
         const now = Date.now();
         const seenSyncedBatchKeys = new Set();
@@ -6494,6 +7350,7 @@ const server = http.createServer(async (req, res) => {
         const incomingQty = Number(newQuantity);
         if (!isNaN(incomingQty)) {
           await withTransaction(async (client) => {
+            await acquireVoucherSyncLock(client, userPhone);
             const pId = productId ? Number(productId) : null;
             const pName = productName ? String(productName).trim() : '';
             const target = await findCloudProductByIdentity(client, userPhone, { productKey: pKey, productName: pName, productId: pId });
@@ -6569,6 +7426,7 @@ const server = http.createServer(async (req, res) => {
       const { productKey, product_key, productId, productName } = body;
 
       await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, userPhone);
         const cleanPKey = String(productKey || product_key || '').trim();
         const cleanPName = productName ? String(productName).trim() : '';
         const cleanPId = productId ? Number(productId) : null;
@@ -6610,12 +7468,13 @@ const server = http.createServer(async (req, res) => {
         deletedKeys.forEach(k => tombstones.add(k));
         if (cleanPName && !sameNameRemaining) tombstones.add(cleanPName);
         if (tombstones.size === 0 && cleanPId) tombstones.add(String(cleanPId));
-        for (const t of tombstones) {
+        const tombstoneList = Array.from(tombstones).filter(Boolean);
+        if (tombstoneList.length > 0) {
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-             VALUES ($1, 'product', $2, $3)
+             SELECT $1, 'product', k, $3 FROM unnest($2::text[]) AS k
              ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-            [userPhone, t, now]
+            [userPhone, tombstoneList, now]
           );
         }
       });
@@ -6641,6 +7500,7 @@ const server = http.createServer(async (req, res) => {
       const normNames = names.map(s => s.toLowerCase());
 
       await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, userPhone);
         let deletedImgs = [];
         if (keys.length > 0) {
           const resRows = await client.query(
@@ -6701,13 +7561,13 @@ const server = http.createServer(async (req, res) => {
         if (tombstones.size === 0) {
           idStrs.forEach(id => tombstones.add(id));
         }
-        for (const t of tombstones) {
-          if (!t) continue;
+        const batchTombstones = Array.from(tombstones).filter(Boolean);
+        if (batchTombstones.length > 0) {
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-             VALUES ($1, 'product', $2, $3)
+             SELECT $1, 'product', k, $3 FROM unnest($2::text[]) AS k
              ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-            [userPhone, t, now]
+            [userPhone, batchTombstones, now]
           );
         }
       });
@@ -6779,21 +7639,92 @@ const server = http.createServer(async (req, res) => {
 
         // 1. Mirror vouchers first so voucher_items deltas match restored/mirrored history
         const mirroredVoucherIds = [];
-        if (Array.isArray(vouchers)) {
+        if (Array.isArray(vouchers) && vouchers.length > 0) {
+          const voucherRows = [];
+          const embeddedItemsByVoucherId = new Map();
           for (const v of vouchers) {
-            const rNo = v && (v.receiptNo || v.receipt_no);
-            if (rNo) mirroredVoucherIds.push(String(rNo));
-            const embeddedItems = (!Array.isArray(voucherItems) && Array.isArray(v?.items)) ? v.items : null;
-            await upsertVoucherAndItems(client, userPhone, v, embeddedItems);
+            if (!v) continue;
+            const rNo = v.receiptNo || v.receipt_no;
+            if (!rNo) continue;
+            const rNoStr = String(rNo);
+            mirroredVoucherIds.push(rNoStr);
+            voucherRows.push({
+              userPhone,
+              receiptNo: rNoStr,
+              timestamp: Math.trunc(Number(v.timestamp) || now),
+              cashierName: v.cashierName || v.cashier_name || 'Cashier',
+              totalAmount: Number(v.totalAmount !== undefined ? v.totalAmount : v.total_amount) || 0,
+              totalItems: Math.trunc(Number(v.totalItems !== undefined ? v.totalItems : v.total_items) || 0),
+              customerName: v.customerName || v.customer_name || 'Not Register',
+              paymentMethod: v.paymentMethod || v.payment_method || 'CASH',
+              isCompleted: (v.isCompleted === undefined && v.is_completed === undefined)
+                ? true
+                : (v.isCompleted === true || v.isCompleted === 1 || v.is_completed === 1),
+              isPurchase: (v.isPurchase === true || v.isPurchase === 1 || v.is_purchase === 1),
+              paidAmount: Number(v.paidAmount !== undefined ? v.paidAmount : v.paid_amount) || 0,
+              changeAmount: Number(v.changeAmount !== undefined ? v.changeAmount : v.change_amount) || 0,
+              balanceAmount: Number(v.balanceAmount !== undefined ? v.balanceAmount : v.balance_amount) || 0,
+              discount: Number(v.discount) || 0,
+              fee: Number(v.fee) || 0,
+              note: v.note || ''
+            });
+            if (!Array.isArray(voucherItems) && Array.isArray(v.items)) {
+              embeddedItemsByVoucherId.set(rNoStr, v.items);
+            }
+          }
+          if (voucherRows.length > 0) {
+            await upsertVouchersBatch(client, voucherRows);
+          }
+          if (!Array.isArray(voucherItems) && embeddedItemsByVoucherId.size > 0) {
+            const replaceIds = Array.from(embeddedItemsByVoucherId.keys());
+            await client.query(
+              `DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
+              [userPhone, replaceIds]
+            );
+            const embeddedRows = [];
+            for (const [rNoStr, list] of embeddedItemsByVoucherId.entries()) {
+              for (const it of list) {
+                embeddedRows.push({
+                  userPhone,
+                  voucherId: rNoStr,
+                  productId: it.productId !== undefined ? it.productId : it.product_id,
+                  productName: it.productName || it.product_name || '',
+                  quantity: it.quantity,
+                  purchasePrice: it.purchasePrice !== undefined ? it.purchasePrice : it.purchase_price,
+                  sellingPrice: it.sellingPrice !== undefined ? it.sellingPrice : it.selling_price,
+                  unitName: it.unitName !== undefined ? it.unitName : (it.unit_name || ''),
+                  conversionFactor: it.conversionFactor !== undefined ? it.conversionFactor : it.conversion_factor,
+                  productKey: it.productKey !== undefined ? it.productKey : (it.product_key || '')
+                });
+              }
+            }
+            if (embeddedRows.length > 0) {
+              await insertVoucherItemsBatch(client, embeddedRows);
+            }
           }
         }
 
         // 2. Mirror voucher items (MERGE across other devices, while clearing stale items for every mirrored or edited voucher)
         if (Array.isArray(voucherItems)) {
           const incomingIds = new Set(mirroredVoucherIds);
+          const batchItemRows = [];
           for (const it of voucherItems) {
             const vId = it.voucherId || it.voucher_id;
-            if (vId) incomingIds.add(String(vId));
+            if (!vId) continue;
+            const vIdStr = String(vId);
+            incomingIds.add(vIdStr);
+            batchItemRows.push({
+              userPhone,
+              voucherId: vIdStr,
+              productId: it.productId !== undefined ? it.productId : it.product_id,
+              productName: it.productName || it.product_name || '',
+              quantity: it.quantity,
+              purchasePrice: it.purchasePrice !== undefined ? it.purchasePrice : it.purchase_price,
+              sellingPrice: it.sellingPrice !== undefined ? it.sellingPrice : it.selling_price,
+              unitName: it.unitName !== undefined ? it.unitName : (it.unit_name || ''),
+              conversionFactor: it.conversionFactor !== undefined ? it.conversionFactor : it.conversion_factor,
+              productKey: it.productKey !== undefined ? it.productKey : (it.product_key || '')
+            });
           }
           const idsToReplace = Array.from(incomingIds);
           if (idsToReplace.length > 0) {
@@ -6802,29 +7733,8 @@ const server = http.createServer(async (req, res) => {
               [userPhone, idsToReplace]
             );
           }
-          for (const it of voucherItems) {
-            const vId = it.voucherId || it.voucher_id;
-            if (!vId) continue;
-            const uName = String(it.unitName !== undefined ? it.unitName : (it.unit_name || '')).trim();
-            const rawFactor = it.conversionFactor !== undefined ? it.conversionFactor : it.conversion_factor;
-            const factor = Math.max(1, parseInt(rawFactor, 10) || 1);
-            await client.query(
-              `INSERT INTO cloud_voucher_items (
-                user_phone, voucher_id, product_key, product_id, product_name, quantity, purchase_price, selling_price, unit_name, conversion_factor
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-              [
-                userPhone,
-                String(vId),
-                String(it.productKey || it.product_key || '').trim(),
-                Number(it.productId !== undefined ? it.productId : it.product_id) || 0,
-                it.productName || it.product_name || '',
-                Number(it.quantity) || 1,
-                Number(it.purchasePrice !== undefined ? it.purchasePrice : it.purchase_price) || 0,
-                Number(it.sellingPrice !== undefined ? it.sellingPrice : it.selling_price) || 0,
-                uName,
-                factor
-              ]
-            );
+          if (batchItemRows.length > 0) {
+            await insertVoucherItemsBatch(client, batchItemRows);
           }
         }
 
@@ -6857,7 +7767,7 @@ const server = http.createServer(async (req, res) => {
           const prodByNameMap = {};
 
           for (const p of products) {
-            const pId = p.id !== undefined && p.id !== null && Number(p.id) > 0 ? Number(p.id) : null;
+            const pId = p.id !== undefined && p.id !== null && Number(p.id) > 0 ? Math.trunc(Number(p.id)) : null;
             const pKey = String(p.productKey || p.product_key || '').trim();
             const pName = (p.name || '').trim();
             if (!pName) continue;
@@ -6872,7 +7782,7 @@ const server = http.createServer(async (req, res) => {
             }
             seenKeys.add(k);
 
-            const targetQty = Math.max(0, Number(p.quantity) || 0);
+            const targetQty = Math.max(0, Math.trunc(Number(p.quantity) || 0));
             const entry = {
               productKey: k,
               pId,
@@ -6886,10 +7796,10 @@ const server = http.createServer(async (req, res) => {
               trackStock: p.trackStock !== undefined ? !!p.trackStock : true,
               barcode: p.barcode || '',
               targetQty,
-              alertQuantity: Number(p.alertQuantity !== undefined ? p.alertQuantity : p.alert_quantity) || 0,
+              alertQuantity: Math.trunc(Number(p.alertQuantity !== undefined ? p.alertQuantity : p.alert_quantity) || 0),
               imageUri: normalizeStoredImageUrl(p.imageUri || '', userPhone),
-              expireDate: Number(p.expireDate !== undefined ? p.expireDate : p.expire_date) || 0,
-              expireAlertDays: p.expireAlertDays !== undefined ? (Number(p.expireAlertDays) || 0) : (p.expire_alert_days !== undefined ? (Number(p.expire_alert_days) || 0) : 30),
+              expireDate: Math.trunc(Number(p.expireDate !== undefined ? p.expireDate : p.expire_date) || 0),
+              expireAlertDays: Math.trunc(p.expireAlertDays !== undefined ? (Number(p.expireAlertDays) || 0) : (p.expire_alert_days !== undefined ? (Number(p.expire_alert_days) || 0) : 30)),
               unitPrices: normalizeUnitPrices(p.unitPrices !== undefined ? p.unitPrices : p.unit_prices)
             };
             mirroredProducts.push(entry);
@@ -6942,16 +7852,25 @@ const server = http.createServer(async (req, res) => {
             }
           }
 
-          for (const mp of mirroredProducts) {
-            const sold = soldByKey[mp.productKey] || 0;
-            const purchased = purchasedByKey[mp.productKey] || 0;
-            const exactInitialQty = mp.targetQty + sold - purchased;
+          if (mirroredProducts.length > 0) {
             await client.query(
               `INSERT INTO cloud_products (
                 user_phone, product_key, product_id, name, group_name, purchase_price,
                 selling_price, unit, note, track_stock, barcode, quantity,
                 initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19)
+              )
+              SELECT t.user_phone, t.product_key, t.product_id, t.name, t.group_name, t.purchase_price,
+                     t.selling_price, t.unit, t.note, t.track_stock, t.barcode, t.quantity,
+                     t.initial_quantity, t.alert_quantity, t.image_uri, t.expire_date, t.expire_alert_days, t.unit_prices, t.updated_at
+              FROM unnest(
+                $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::double precision[],
+                $7::double precision[], $8::text[], $9::text[], $10::boolean[], $11::text[], $12::integer[],
+                $13::integer[], $14::integer[], $15::text[], $16::bigint[], $17::integer[], $18::jsonb[], $19::bigint[]
+              ) AS t(
+                user_phone, product_key, product_id, name, group_name, purchase_price,
+                selling_price, unit, note, track_stock, barcode, quantity,
+                initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
+              )
               ON CONFLICT (user_phone, product_key) DO UPDATE SET
                 product_id = EXCLUDED.product_id,
                 name = EXCLUDED.name,
@@ -6971,30 +7890,33 @@ const server = http.createServer(async (req, res) => {
                 unit_prices = EXCLUDED.unit_prices,
                 updated_at = EXCLUDED.updated_at`,
               [
-                userPhone,
-                mp.productKey,
-                mp.pId,
-                mp.pName,
-                mp.groupName,
-                mp.purchasePrice,
-                mp.sellingPrice,
-                mp.unit,
-                mp.note,
-                mp.trackStock,
-                mp.barcode,
-                mp.targetQty,
-                exactInitialQty,
-                mp.alertQuantity,
-                mp.imageUri,
-                mp.expireDate,
-                mp.expireAlertDays,
-                JSON.stringify(mp.unitPrices),
-                now
+                mirroredProducts.map(() => userPhone),
+                mirroredProducts.map(mp => mp.productKey),
+                mirroredProducts.map(mp => mp.pId),
+                mirroredProducts.map(mp => mp.pName),
+                mirroredProducts.map(mp => mp.groupName),
+                mirroredProducts.map(mp => mp.purchasePrice),
+                mirroredProducts.map(mp => mp.sellingPrice),
+                mirroredProducts.map(mp => mp.unit),
+                mirroredProducts.map(mp => mp.note),
+                mirroredProducts.map(mp => mp.trackStock),
+                mirroredProducts.map(mp => mp.barcode),
+                mirroredProducts.map(mp => mp.targetQty),
+                mirroredProducts.map(mp => Math.trunc(mp.targetQty + (soldByKey[mp.productKey] || 0) - (purchasedByKey[mp.productKey] || 0))),
+                mirroredProducts.map(mp => mp.alertQuantity),
+                mirroredProducts.map(mp => mp.imageUri),
+                mirroredProducts.map(mp => mp.expireDate),
+                mirroredProducts.map(mp => mp.expireAlertDays),
+                mirroredProducts.map(mp => JSON.stringify(mp.unitPrices)),
+                mirroredProducts.map(() => now)
               ]
             );
           }
+          const activeMirrorImages = new Set(mirroredProducts.map(mp => mp.imageUri).filter(Boolean));
           for (const oldUri of previousMirrorImages) {
-            await deleteUnusedProductImageFile(client, oldUri, userPhone);
+            if (!activeMirrorImages.has(oldUri)) {
+              await deleteUnusedProductImageFile(client, oldUri, userPhone);
+            }
           }
         }
 
@@ -7002,48 +7924,54 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(customers)) {
           await client.query(`DELETE FROM cloud_customers WHERE user_phone = $1`, [userPhone]);
           const seen = new Set();
+          const custBatch = [];
           for (const c of customers) {
             const cName = (c.name || '').trim();
             const norm = cName.toLowerCase();
             if (cName && !seen.has(norm)) {
               seen.add(norm);
-              await client.query(
-                `INSERT INTO cloud_customers (user_phone, name, customer_id, phone, address, note)
-                 VALUES ($1,$2,$3,$4,$5,$6)
-                 ON CONFLICT (user_phone, name) DO UPDATE SET
-                   customer_id = EXCLUDED.customer_id,
-                   phone = EXCLUDED.phone,
-                   address = EXCLUDED.address,
-                   note = EXCLUDED.note`,
-                [userPhone, cName, Number(c.id) || 0, c.phone || '', c.address || '', c.note || '']
-              );
+              custBatch.push([userPhone, cName, Math.trunc(Number(c.id) || 0), String(c.phone || ''), String(c.address || ''), String(c.note || '')]);
             }
+          }
+          if (custBatch.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_customers (user_phone, name, customer_id, phone, address, note)
+               SELECT t.user_phone, t.name, t.customer_id, t.phone, t.address, t.note
+               FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[])
+                 AS t(user_phone, name, customer_id, phone, address, note)
+               ON CONFLICT (user_phone, name) DO UPDATE SET
+                 customer_id = EXCLUDED.customer_id,
+                 phone = EXCLUDED.phone,
+                 address = EXCLUDED.address,
+                 note = EXCLUDED.note`,
+              Array.from({ length: 6 }, (_, idx) => custBatch.map(r => r[idx]))
+            );
           }
         }
 
         // 5. Mirror groups & units
         if (Array.isArray(groups)) {
           await client.query(`DELETE FROM cloud_product_groups WHERE user_phone = $1`, [userPhone]);
-          for (const g of groups) {
-            const gName = String(g || '').trim();
-            if (gName) {
-              await client.query(
-                `INSERT INTO cloud_product_groups (user_phone, name) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-                [userPhone, gName]
-              );
-            }
+          const groupNames = [...new Set(groups.map(g => String(g || '').trim()).filter(Boolean))];
+          if (groupNames.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_product_groups (user_phone, name)
+               SELECT $1, g_name FROM unnest($2::text[]) AS g_name
+               ON CONFLICT DO NOTHING`,
+              [userPhone, groupNames]
+            );
           }
         }
         if (Array.isArray(units)) {
           await client.query(`DELETE FROM cloud_product_units WHERE user_phone = $1`, [userPhone]);
-          for (const u of units) {
-            const uName = String(u || '').trim();
-            if (uName) {
-              await client.query(
-                `INSERT INTO cloud_product_units (user_phone, name) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-                [userPhone, uName]
-              );
-            }
+          const unitNames = [...new Set(units.map(u => String(u || '').trim()).filter(Boolean))];
+          if (unitNames.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_product_units (user_phone, name)
+               SELECT $1, u_name FROM unnest($2::text[]) AS u_name
+               ON CONFLICT DO NOTHING`,
+              [userPhone, unitNames]
+            );
           }
         }
 
@@ -7051,42 +7979,54 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(payments)) {
           await client.query(`DELETE FROM cloud_payments WHERE user_phone = $1`, [userPhone]);
           const seenPay = new Set();
+          const payBatch = [];
           for (const p of payments) {
             const m = (p.method || p.payment_method || '').trim();
             const norm = m.toLowerCase();
             if (m && !seenPay.has(norm)) {
               seenPay.add(norm);
-              await client.query(
-                `INSERT INTO cloud_payments (user_phone, method, amount, date)
-                 VALUES ($1,$2,$3,$4)
-                 ON CONFLICT (user_phone, method) DO UPDATE SET
-                   amount = EXCLUDED.amount,
-                   date = EXCLUDED.date`,
-                [userPhone, m, Number(p.amount) || 0, Number(p.date) || now]
-              );
+              payBatch.push([userPhone, m, Number(p.amount) || 0, Math.trunc(Number(p.date) || now)]);
             }
+          }
+          if (payBatch.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_payments (user_phone, method, amount, date)
+               SELECT t.user_phone, t.method, t.amount, t.date
+               FROM unnest($1::text[], $2::text[], $3::double precision[], $4::bigint[])
+                 AS t(user_phone, method, amount, date)
+               ON CONFLICT (user_phone, method) DO UPDATE SET
+                 amount = EXCLUDED.amount,
+                 date = EXCLUDED.date`,
+              Array.from({ length: 4 }, (_, idx) => payBatch.map(r => r[idx]))
+            );
           }
         }
 
         if (Array.isArray(suppliers)) {
           await client.query(`DELETE FROM cloud_suppliers WHERE user_phone = $1`, [userPhone]);
           const seenSup = new Set();
+          const supBatch = [];
           for (const s of suppliers) {
             const sName = (s.name || '').trim();
             const norm = sName.toLowerCase();
             if (sName && !seenSup.has(norm)) {
               seenSup.add(norm);
-              await client.query(
-                `INSERT INTO cloud_suppliers (user_phone, name, supplier_id, phone, address, note)
-                 VALUES ($1,$2,$3,$4,$5,$6)
-                 ON CONFLICT (user_phone, name) DO UPDATE SET
-                   supplier_id = EXCLUDED.supplier_id,
-                   phone = EXCLUDED.phone,
-                   address = EXCLUDED.address,
-                   note = EXCLUDED.note`,
-                [userPhone, sName, Number(s.id) || 0, s.phone || '', s.address || '', s.note || '']
-              );
+              supBatch.push([userPhone, sName, Math.trunc(Number(s.id) || 0), String(s.phone || ''), String(s.address || ''), String(s.note || '')]);
             }
+          }
+          if (supBatch.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_suppliers (user_phone, name, supplier_id, phone, address, note)
+               SELECT t.user_phone, t.name, t.supplier_id, t.phone, t.address, t.note
+               FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[])
+                 AS t(user_phone, name, supplier_id, phone, address, note)
+               ON CONFLICT (user_phone, name) DO UPDATE SET
+                 supplier_id = EXCLUDED.supplier_id,
+                 phone = EXCLUDED.phone,
+                 address = EXCLUDED.address,
+                 note = EXCLUDED.note`,
+              Array.from({ length: 6 }, (_, idx) => supBatch.map(r => r[idx]))
+            );
           }
         }
 
@@ -7094,40 +8034,52 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(expenseCategories)) {
           await client.query(`DELETE FROM cloud_expense_categories WHERE user_phone = $1`, [userPhone]);
           const seenCats = new Set();
+          const catBatch = [];
           for (const ec of expenseCategories) {
             const name = (ec.name || ec.category_name || '').trim();
             const norm = name.toLowerCase();
             if (name && !seenCats.has(norm)) {
               seenCats.add(norm);
-              await client.query(
-                `INSERT INTO cloud_expense_categories (user_phone, name, icon_name)
-                 VALUES ($1,$2,$3)
-                 ON CONFLICT (user_phone, name) DO UPDATE SET icon_name = EXCLUDED.icon_name`,
-                [userPhone, name, ec.iconName || ec.icon_name || 'ShoppingCart']
-              );
+              catBatch.push([userPhone, name, String(ec.iconName || ec.icon_name || 'ShoppingCart')]);
             }
+          }
+          if (catBatch.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_expense_categories (user_phone, name, icon_name)
+               SELECT t.user_phone, t.name, t.icon_name
+               FROM unnest($1::text[], $2::text[], $3::text[]) AS t(user_phone, name, icon_name)
+               ON CONFLICT (user_phone, name) DO UPDATE SET icon_name = EXCLUDED.icon_name`,
+              Array.from({ length: 3 }, (_, idx) => catBatch.map(r => r[idx]))
+            );
           }
         }
 
         if (Array.isArray(expenses)) {
           await client.query(`DELETE FROM cloud_expenses WHERE user_phone = $1`, [userPhone]);
-          for (const e of expenses) {
+          const expBatch = expenses.map(e => [
+            userPhone,
+            String(e.categoryName || e.category_name || ''),
+            String(e.description || ''),
+            Number(e.amount) || 0,
+            String(e.paymentMethod || e.payment_method || 'CASH'),
+            String(e.note || ''),
+            Math.trunc(Number(e.timestamp) || now),
+            String(e.dateString || e.date_string || ''),
+            String(e.timeString || e.time_string || '')
+          ]);
+          if (expBatch.length > 0) {
             await client.query(
               `INSERT INTO cloud_expenses (
                 user_phone, category_name, description, amount, payment_method, note,
                 timestamp, date_string, time_string
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-              [
-                userPhone,
-                e.categoryName || e.category_name || '',
-                e.description || '',
-                Number(e.amount) || 0,
-                e.paymentMethod || e.payment_method || 'CASH',
-                e.note || '',
-                Number(e.timestamp) || now,
-                e.dateString || e.date_string || '',
-                e.timeString || e.time_string || ''
-              ]
+              )
+              SELECT t.user_phone, t.category_name, t.description, t.amount, t.payment_method, t.note,
+                     t.timestamp, t.date_string, t.time_string
+              FROM unnest(
+                $1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[], $6::text[],
+                $7::bigint[], $8::text[], $9::text[]
+              ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string)`,
+              Array.from({ length: 9 }, (_, idx) => expBatch.map(r => r[idx]))
             );
           }
         }
@@ -7135,33 +8087,51 @@ const server = http.createServer(async (req, res) => {
         // 8. Mirror stock adjustments
         if (Array.isArray(stockAdjustments)) {
           await client.query(`DELETE FROM cloud_stock_adjustments WHERE user_phone = $1`, [userPhone]);
-          for (const sa of stockAdjustments) {
+          const adjBatch = stockAdjustments.map(sa => [
+            userPhone,
+            String(sa.productKey || sa.product_key || '').trim(),
+            Math.trunc(Number(sa.productId) || 0),
+            String(sa.productName || ''),
+            String(sa.adjustmentType || 'STOCK_OUT'),
+            String(sa.reasonTitle || ''),
+            String(sa.description || ''),
+            Math.trunc(Number(sa.quantity) || 0),
+            Math.trunc(Number(sa.beforeQuantity) || 0),
+            Math.trunc(Number(sa.afterQuantity) || 0),
+            Math.trunc(Number(sa.timestamp) || now),
+            String(sa.adjustedBy || '')
+          ]);
+          if (adjBatch.length > 0) {
             await client.query(
               `INSERT INTO cloud_stock_adjustments (
                 user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
                 description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-              [
-                userPhone,
-                String(sa.productKey || sa.product_key || '').trim(),
-                Number(sa.productId) || 0,
-                sa.productName || '',
-                sa.adjustmentType || 'STOCK_OUT',
-                sa.reasonTitle || '',
-                sa.description || '',
-                Number(sa.quantity) || 0,
-                Number(sa.beforeQuantity) || 0,
-                Number(sa.afterQuantity) || 0,
-                Number(sa.timestamp) || now,
-                sa.adjustedBy || ''
-              ]
+              )
+              SELECT t.user_phone, t.product_key, t.product_id, t.product_name, t.adjustment_type, t.reason_title,
+                     t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by
+              FROM unnest(
+                $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[],
+                $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[]
+              ) AS t(
+                user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
+                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+              )`,
+              Array.from({ length: 12 }, (_, idx) => adjBatch.map(r => r[idx]))
             );
           }
         }
 
+        const mirroredEntityTypes = ['product', 'voucher'];
+        if (Array.isArray(customers)) mirroredEntityTypes.push('customer');
+        if (Array.isArray(groups)) mirroredEntityTypes.push('group');
+        if (Array.isArray(units)) mirroredEntityTypes.push('unit');
+        if (Array.isArray(payments)) mirroredEntityTypes.push('payment');
+        if (Array.isArray(suppliers)) mirroredEntityTypes.push('supplier');
+        if (Array.isArray(expenseCategories)) mirroredEntityTypes.push('expense_category');
+        if (Array.isArray(expenses)) mirroredEntityTypes.push('expense');
         await client.query(
-          `DELETE FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type IN ('product', 'voucher')`,
-          [userPhone]
+          `DELETE FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = ANY($2::text[])`,
+          [userPhone, mirroredEntityTypes]
         );
         await recalculateUserProductStock(client, userPhone);
       });
@@ -7191,43 +8161,64 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         const now = Date.now();
-        if (Array.isArray(deletedCustomers)) {
+        if (Array.isArray(deletedCustomers) && deletedCustomers.length > 0) {
+          const delNames = [];
+          const delIds = [];
+          const delKeys = new Set();
           for (const dc of deletedCustomers) {
             const norm = String(dc).trim();
             if (!norm) continue;
+            delNames.push(norm);
+            delKeys.add(norm);
             const idNum = Number(norm);
+            if (!isNaN(idNum) && idNum > 0) delIds.push(Math.trunc(idNum));
+          }
+          if (delNames.length > 0 || delIds.length > 0) {
             await client.query(
               `DELETE FROM cloud_customers
-               WHERE user_phone = $1 AND (name = $2 OR ($3::bigint IS NOT NULL AND customer_id = $3))`,
-              [userPhone, norm, !isNaN(idNum) && idNum > 0 ? idNum : null]
+               WHERE user_phone = $1 AND (name = ANY($2::text[]) OR customer_id = ANY($3::bigint[]))`,
+              [userPhone, delNames, delIds]
             );
+          }
+          const delKeyArr = Array.from(delKeys);
+          if (delKeyArr.length > 0) {
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-               VALUES ($1, 'customer', $2, $3)
+               SELECT $1, 'customer', k, $3 FROM unnest($2::text[]) AS k
                ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-              [userPhone, norm, now]
+              [userPhone, delKeyArr, now]
             );
           }
         }
 
-        if (Array.isArray(customers)) {
+        if (Array.isArray(customers) && customers.length > 0) {
+          const custMap = new Map();
+          const clearKeys = new Set();
           for (const c of customers) {
-            const cName = (c.name || '').trim();
+            const cName = (c?.name || '').trim();
             if (!cName) continue;
+            custMap.set(cName, [userPhone, cName, Math.trunc(Number(c.id) || 0), String(c.phone || ''), String(c.address || ''), String(c.note || '')]);
+            clearKeys.add(cName);
+            clearKeys.add(String(c.id || ''));
+          }
+          if (custMap.size > 0) {
+            const cRows = Array.from(custMap.values());
             await client.query(
               `INSERT INTO cloud_customers (user_phone, name, customer_id, phone, address, note)
-               VALUES ($1,$2,$3,$4,$5,$6)
+               SELECT t.user_phone, t.name, t.customer_id, t.phone, t.address, t.note
+               FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[])
+                 AS t(user_phone, name, customer_id, phone, address, note)
                ON CONFLICT (user_phone, name) DO UPDATE SET
                  customer_id = EXCLUDED.customer_id,
                  phone = EXCLUDED.phone,
                  address = EXCLUDED.address,
                  note = EXCLUDED.note`,
-              [userPhone, cName, Number(c.id) || 0, c.phone || '', c.address || '', c.note || '']
+              Array.from({ length: 6 }, (_, idx) => cRows.map(r => r[idx]))
             );
             await client.query(
               `DELETE FROM cloud_deleted_entities
-               WHERE user_phone = $1 AND entity_type = 'customer' AND (entity_key = $2 OR entity_key = $3)`,
-              [userPhone, cName, String(c.id || '')]
+               WHERE user_phone = $1 AND entity_type = 'customer' AND entity_key = ANY($2::text[])`,
+              [userPhone, Array.from(clearKeys)]
             );
           }
         }
@@ -7281,28 +8272,28 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         const now = Date.now();
-        if (Array.isArray(deletedGroups)) {
-          for (const dg of deletedGroups) {
-            const g = String(dg || '').trim();
-            if (!g) continue;
-            await client.query(`DELETE FROM cloud_product_groups WHERE user_phone = $1 AND name = $2`, [userPhone, g]);
+        if (Array.isArray(deletedGroups) && deletedGroups.length > 0) {
+          const delGroupNames = [...new Set(deletedGroups.map(dg => String(dg || '').trim()).filter(Boolean))];
+          if (delGroupNames.length > 0) {
+            await client.query(`DELETE FROM cloud_product_groups WHERE user_phone = $1 AND name = ANY($2::text[])`, [userPhone, delGroupNames]);
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-               VALUES ($1, 'group', $2, $3) ON CONFLICT DO NOTHING`,
-              [userPhone, g, now]
+               SELECT $1, 'group', g, $3 FROM unnest($2::text[]) AS g
+               ON CONFLICT DO NOTHING`,
+              [userPhone, delGroupNames, now]
             );
           }
         }
         if (Array.isArray(groups)) {
           await client.query(`DELETE FROM cloud_product_groups WHERE user_phone = $1`, [userPhone]);
-          for (const g of groups) {
-            const gName = String(g || '').trim();
-            if (gName) {
-              await client.query(
-                `INSERT INTO cloud_product_groups (user_phone, name) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-                [userPhone, gName]
-              );
-            }
+          const groupNames = [...new Set(groups.map(g => String(g || '').trim()).filter(Boolean))];
+          if (groupNames.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_product_groups (user_phone, name)
+               SELECT $1, g_name FROM unnest($2::text[]) AS g_name
+               ON CONFLICT DO NOTHING`,
+              [userPhone, groupNames]
+            );
           }
         }
       });
@@ -7347,28 +8338,28 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         const now = Date.now();
-        if (Array.isArray(deletedUnits)) {
-          for (const du of deletedUnits) {
-            const u = String(du || '').trim();
-            if (!u) continue;
-            await client.query(`DELETE FROM cloud_product_units WHERE user_phone = $1 AND name = $2`, [userPhone, u]);
+        if (Array.isArray(deletedUnits) && deletedUnits.length > 0) {
+          const delUnitNames = [...new Set(deletedUnits.map(du => String(du || '').trim()).filter(Boolean))];
+          if (delUnitNames.length > 0) {
+            await client.query(`DELETE FROM cloud_product_units WHERE user_phone = $1 AND name = ANY($2::text[])`, [userPhone, delUnitNames]);
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-               VALUES ($1, 'unit', $2, $3) ON CONFLICT DO NOTHING`,
-              [userPhone, u, now]
+               SELECT $1, 'unit', u, $3 FROM unnest($2::text[]) AS u
+               ON CONFLICT DO NOTHING`,
+              [userPhone, delUnitNames, now]
             );
           }
         }
         if (Array.isArray(units)) {
           await client.query(`DELETE FROM cloud_product_units WHERE user_phone = $1`, [userPhone]);
-          for (const u of units) {
-            const uName = String(u || '').trim();
-            if (uName) {
-              await client.query(
-                `INSERT INTO cloud_product_units (user_phone, name) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-                [userPhone, uName]
-              );
-            }
+          const unitNames = [...new Set(units.map(u => String(u || '').trim()).filter(Boolean))];
+          if (unitNames.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_product_units (user_phone, name)
+               SELECT $1, u_name FROM unnest($2::text[]) AS u_name
+               ON CONFLICT DO NOTHING`,
+              [userPhone, unitNames]
+            );
           }
         }
       });
@@ -7413,33 +8404,40 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         const now = Date.now();
-        if (Array.isArray(deletedPayments)) {
-          for (const dp of deletedPayments) {
-            const m = String(dp || '').trim();
-            if (!m) continue;
-            await client.query(`DELETE FROM cloud_payments WHERE user_phone = $1 AND LOWER(method) = LOWER($2)`, [userPhone, m]);
+        if (Array.isArray(deletedPayments) && deletedPayments.length > 0) {
+          const delMethods = [...new Set(deletedPayments.map(dp => String(dp || '').trim()).filter(Boolean))];
+          if (delMethods.length > 0) {
+            const lowerDel = delMethods.map(m => m.toLowerCase());
+            await client.query(`DELETE FROM cloud_payments WHERE user_phone = $1 AND LOWER(method) = ANY($2::text[])`, [userPhone, lowerDel]);
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-               VALUES ($1, 'payment', $2, $3) ON CONFLICT DO NOTHING`,
-              [userPhone, m, now]
+               SELECT $1, 'payment', m, $3 FROM unnest($2::text[]) AS m
+               ON CONFLICT DO NOTHING`,
+              [userPhone, delMethods, now]
             );
           }
         }
         if (Array.isArray(payments)) {
           await client.query(`DELETE FROM cloud_payments WHERE user_phone = $1`, [userPhone]);
           const seenPay = new Set();
+          const payBatch = [];
           for (const p of payments) {
-            const m = (p.method || p.payment_method || '').trim();
+            const m = (p?.method || p?.payment_method || '').trim();
             const norm = m.toLowerCase();
             if (m && !seenPay.has(norm)) {
               seenPay.add(norm);
-              await client.query(
-                `INSERT INTO cloud_payments (user_phone, method, amount, date)
-                 VALUES ($1,$2,$3,$4)
-                 ON CONFLICT (user_phone, method) DO UPDATE SET amount = EXCLUDED.amount, date = EXCLUDED.date`,
-                [userPhone, m, Number(p.amount) || 0, Number(p.date) || now]
-              );
+              payBatch.push([userPhone, m, Number(p.amount) || 0, Math.trunc(Number(p.date) || now)]);
             }
+          }
+          if (payBatch.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_payments (user_phone, method, amount, date)
+               SELECT t.user_phone, t.method, t.amount, t.date
+               FROM unnest($1::text[], $2::text[], $3::double precision[], $4::bigint[])
+                 AS t(user_phone, method, amount, date)
+               ON CONFLICT (user_phone, method) DO UPDATE SET amount = EXCLUDED.amount, date = EXCLUDED.date`,
+              Array.from({ length: 4 }, (_, idx) => payBatch.map(r => r[idx]))
+            );
           }
         }
       });
@@ -7484,42 +8482,63 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         const now = Date.now();
-        if (Array.isArray(deletedSuppliers)) {
+        if (Array.isArray(deletedSuppliers) && deletedSuppliers.length > 0) {
+          const delNames = [];
+          const delIds = [];
+          const delKeys = new Set();
           for (const ds of deletedSuppliers) {
             const norm = String(ds).trim();
             if (!norm) continue;
+            delNames.push(norm);
+            delKeys.add(norm);
             const idNum = Number(norm);
+            if (!isNaN(idNum) && idNum > 0) delIds.push(Math.trunc(idNum));
+          }
+          if (delNames.length > 0 || delIds.length > 0) {
             await client.query(
               `DELETE FROM cloud_suppliers
-               WHERE user_phone = $1 AND (name = $2 OR ($3::bigint IS NOT NULL AND supplier_id = $3))`,
-              [userPhone, norm, !isNaN(idNum) && idNum > 0 ? idNum : null]
+               WHERE user_phone = $1 AND (name = ANY($2::text[]) OR supplier_id = ANY($3::bigint[]))`,
+              [userPhone, delNames, delIds]
             );
+          }
+          const delKeyArr = Array.from(delKeys);
+          if (delKeyArr.length > 0) {
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-               VALUES ($1, 'supplier', $2, $3)
+               SELECT $1, 'supplier', k, $3 FROM unnest($2::text[]) AS k
                ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-              [userPhone, norm, now]
+              [userPhone, delKeyArr, now]
             );
           }
         }
-        if (Array.isArray(suppliers)) {
+        if (Array.isArray(suppliers) && suppliers.length > 0) {
+          const supMap = new Map();
+          const clearKeys = new Set();
           for (const s of suppliers) {
-            const sName = (s.name || '').trim();
+            const sName = (s?.name || '').trim();
             if (!sName) continue;
+            supMap.set(sName, [userPhone, sName, Math.trunc(Number(s.id) || 0), String(s.phone || ''), String(s.address || ''), String(s.note || '')]);
+            clearKeys.add(sName);
+            clearKeys.add(String(s.id || ''));
+          }
+          if (supMap.size > 0) {
+            const sRows = Array.from(supMap.values());
             await client.query(
               `INSERT INTO cloud_suppliers (user_phone, name, supplier_id, phone, address, note)
-               VALUES ($1,$2,$3,$4,$5,$6)
+               SELECT t.user_phone, t.name, t.supplier_id, t.phone, t.address, t.note
+               FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[])
+                 AS t(user_phone, name, supplier_id, phone, address, note)
                ON CONFLICT (user_phone, name) DO UPDATE SET
                  supplier_id = EXCLUDED.supplier_id,
                  phone = EXCLUDED.phone,
                  address = EXCLUDED.address,
                  note = EXCLUDED.note`,
-              [userPhone, sName, Number(s.id) || 0, s.phone || '', s.address || '', s.note || '']
+              Array.from({ length: 6 }, (_, idx) => sRows.map(r => r[idx]))
             );
             await client.query(
               `DELETE FROM cloud_deleted_entities
-               WHERE user_phone = $1 AND entity_type = 'supplier' AND (entity_key = $2 OR entity_key = $3)`,
-              [userPhone, sName, String(s.id || '')]
+               WHERE user_phone = $1 AND entity_type = 'supplier' AND entity_key = ANY($2::text[])`,
+              [userPhone, Array.from(clearKeys)]
             );
           }
         }
@@ -7572,89 +8591,109 @@ const server = http.createServer(async (req, res) => {
       let syncedCount = 0;
       await withTransaction(async (client) => {
         const now = Date.now();
-        if (Array.isArray(deletedExpenseCategories)) {
-          for (const dc of deletedExpenseCategories) {
-            const norm = String(dc || '').trim();
-            if (!norm) continue;
+        if (Array.isArray(deletedExpenseCategories) && deletedExpenseCategories.length > 0) {
+          const delCats = [...new Set(deletedExpenseCategories.map(dc => String(dc || '').trim()).filter(Boolean))];
+          if (delCats.length > 0) {
             await client.query(
-              `DELETE FROM cloud_expense_categories WHERE user_phone = $1 AND LOWER(TRIM(name)) = LOWER($2)`,
-              [userPhone, norm]
+              `DELETE FROM cloud_expense_categories WHERE user_phone = $1 AND LOWER(TRIM(name)) = ANY($2::text[])`,
+              [userPhone, delCats.map(c => c.toLowerCase())]
             );
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-               VALUES ($1, 'expense_category', $2, $3)
+               SELECT $1, 'expense_category', k, $3 FROM unnest($2::text[]) AS k
                ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-              [userPhone, norm, now]
+              [userPhone, delCats, now]
             );
           }
         }
-        if (Array.isArray(deletedExpenses)) {
+        if (Array.isArray(deletedExpenses) && deletedExpenses.length > 0) {
+          const delTsSet = new Set();
           for (const de of deletedExpenses) {
             const tsVal = typeof de === 'object' ? Number(de?.timestamp) : Number(de);
-            if (!tsVal || isNaN(tsVal)) continue;
+            if (tsVal && !isNaN(tsVal)) delTsSet.add(Math.trunc(tsVal));
+          }
+          const delTsArr = Array.from(delTsSet);
+          if (delTsArr.length > 0) {
             await client.query(
-              `DELETE FROM cloud_expenses WHERE user_phone = $1 AND timestamp = $2`,
-              [userPhone, tsVal]
+              `DELETE FROM cloud_expenses WHERE user_phone = $1 AND timestamp = ANY($2::bigint[])`,
+              [userPhone, delTsArr]
             );
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-               VALUES ($1, 'expense', $2, $3)
+               SELECT $1, 'expense', k, $3 FROM unnest($2::text[]) AS k
                ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-              [userPhone, String(tsVal), now]
+              [userPhone, delTsArr.map(String), now]
             );
           }
         }
-        if (Array.isArray(expenseCategories)) {
+        if (Array.isArray(expenseCategories) && expenseCategories.length > 0) {
+          const catMap = new Map();
           for (const ec of expenseCategories) {
-            const cName = (ec.name || ec.categoryName || ec.category_name || '').trim();
+            const cName = (ec?.name || ec?.categoryName || ec?.category_name || '').trim();
             if (!cName) continue;
+            catMap.set(cName, [userPhone, cName, String(ec.iconName || ec.icon_name || 'ShoppingCart')]);
+          }
+          if (catMap.size > 0) {
+            const cRows = Array.from(catMap.values());
             await client.query(
               `INSERT INTO cloud_expense_categories (user_phone, name, icon_name)
-               VALUES ($1, $2, $3)
+               SELECT t.user_phone, t.name, t.icon_name
+               FROM unnest($1::text[], $2::text[], $3::text[]) AS t(user_phone, name, icon_name)
                ON CONFLICT (user_phone, name) DO UPDATE SET icon_name = EXCLUDED.icon_name`,
-              [userPhone, cName, ec.iconName || ec.icon_name || 'ShoppingCart']
+              Array.from({ length: 3 }, (_, idx) => cRows.map(r => r[idx]))
             );
             await client.query(
               `DELETE FROM cloud_deleted_entities
-               WHERE user_phone = $1 AND entity_type = 'expense_category' AND LOWER(TRIM(entity_key)) = LOWER($2)`,
-              [userPhone, cName]
+               WHERE user_phone = $1 AND entity_type = 'expense_category' AND LOWER(TRIM(entity_key)) = ANY($2::text[])`,
+              [userPhone, Array.from(catMap.keys()).map(c => c.toLowerCase())]
             );
           }
         }
-        if (Array.isArray(expenses)) {
-          const clearedTimestamps = new Set();
+        if (Array.isArray(expenses) && expenses.length > 0) {
+          const tsSet = new Set();
+          const expBatch = [];
           for (const e of expenses) {
-            const ts = Number(e.timestamp) || now;
-            if (!clearedTimestamps.has(ts)) {
-              clearedTimestamps.add(ts);
-              await client.query(
-                `DELETE FROM cloud_expenses WHERE user_phone = $1 AND timestamp = $2`,
-                [userPhone, ts]
-              );
-              await client.query(
-                `DELETE FROM cloud_deleted_entities
-                 WHERE user_phone = $1 AND entity_type = 'expense' AND entity_key = $2`,
-                [userPhone, String(ts)]
-              );
-            }
+            const ts = Math.trunc(Number(e.timestamp) || now);
+            tsSet.add(ts);
+            expBatch.push([
+              userPhone,
+              String(e.categoryName || e.category_name || ''),
+              String(e.description || ''),
+              Number(e.amount) || 0,
+              String(e.paymentMethod || e.payment_method || 'CASH'),
+              String(e.note || ''),
+              ts,
+              String(e.dateString || e.date_string || ''),
+              String(e.timeString || e.time_string || '')
+            ]);
+          }
+          const tsArr = Array.from(tsSet);
+          if (tsArr.length > 0) {
+            await client.query(
+              `DELETE FROM cloud_expenses WHERE user_phone = $1 AND timestamp = ANY($2::bigint[])`,
+              [userPhone, tsArr]
+            );
+            await client.query(
+              `DELETE FROM cloud_deleted_entities
+               WHERE user_phone = $1 AND entity_type = 'expense' AND entity_key = ANY($2::text[])`,
+              [userPhone, tsArr.map(String)]
+            );
+          }
+          if (expBatch.length > 0) {
             await client.query(
               `INSERT INTO cloud_expenses (
                 user_phone, category_name, description, amount, payment_method, note,
                 timestamp, date_string, time_string
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-              [
-                userPhone,
-                e.categoryName || e.category_name || '',
-                e.description || '',
-                Number(e.amount) || 0,
-                e.paymentMethod || e.payment_method || 'CASH',
-                e.note || '',
-                ts,
-                e.dateString || e.date_string || '',
-                e.timeString || e.time_string || ''
-              ]
+              )
+              SELECT t.user_phone, t.category_name, t.description, t.amount, t.payment_method, t.note,
+                     t.timestamp, t.date_string, t.time_string
+              FROM unnest(
+                $1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[], $6::text[],
+                $7::bigint[], $8::text[], $9::text[]
+              ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string)`,
+              Array.from({ length: 9 }, (_, idx) => expBatch.map(r => r[idx]))
             );
-            syncedCount++;
+            syncedCount = expBatch.length;
           }
         }
       });
@@ -7676,46 +8715,92 @@ const server = http.createServer(async (req, res) => {
       let syncedCount = 0;
       if (Array.isArray(stockAdjustments) && stockAdjustments.length > 0) {
         await withTransaction(async (client) => {
+          await acquireVoucherSyncLock(client, userPhone);
           const now = Date.now();
+          const candidateRows = [];
+          const tsSet = new Set();
           for (const sa of stockAdjustments) {
             const pKey = String(sa.productKey || sa.product_key || '').trim();
             const pName = String(sa.productName || '').trim();
             const adjType = String(sa.adjustmentType || 'STOCK_OUT').trim();
-            const qty = Number(sa.quantity) || 0;
-            const ts = Number(sa.timestamp) || now;
+            const qty = Math.trunc(Number(sa.quantity) || 0);
+            const ts = Math.trunc(Number(sa.timestamp) || now);
             if ((!pKey && !pName) || qty <= 0) continue;
+            tsSet.add(ts);
+            candidateRows.push({
+              pKey,
+              pName,
+              normName: pName.toLowerCase(),
+              adjType,
+              qty,
+              ts,
+              productId: Math.trunc(Number(sa.productId) || 0),
+              reasonTitle: String(sa.reasonTitle || ''),
+              description: String(sa.description || ''),
+              beforeQuantity: Math.trunc(Number(sa.beforeQuantity) || 0),
+              afterQuantity: Math.trunc(Number(sa.afterQuantity) || 0),
+              adjustedBy: String(sa.adjustedBy || '')
+            });
+          }
+          if (candidateRows.length === 0) return;
 
-            const existing = await client.query(
-              `SELECT id FROM cloud_stock_adjustments
-               WHERE user_phone = $1 AND timestamp = $2
-                 AND (($3 <> '' AND product_key = $3) OR LOWER(TRIM(product_name)) = LOWER(TRIM($4)))
-                 AND adjustment_type = $5 AND quantity = $6
-               LIMIT 1`,
-              [userPhone, ts, pKey, pName, adjType, qty]
-            );
-            if (existing.rows.length === 0) {
-              await client.query(
-                `INSERT INTO cloud_stock_adjustments (
-                  user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-                  description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-                [
-                  userPhone,
-                  pKey,
-                  Number(sa.productId) || 0,
-                  pName,
-                  adjType,
-                  String(sa.reasonTitle || ''),
-                  String(sa.description || ''),
-                  qty,
-                  Number(sa.beforeQuantity) || 0,
-                  Number(sa.afterQuantity) || 0,
-                  ts,
-                  String(sa.adjustedBy || '')
-                ]
-              );
-              syncedCount++;
+          const { rows: existingRows } = await client.query(
+            `SELECT timestamp, product_key, LOWER(TRIM(product_name)) AS norm_name, adjustment_type, quantity
+             FROM cloud_stock_adjustments
+             WHERE user_phone = $1 AND timestamp = ANY($2::bigint[])`,
+            [userPhone, Array.from(tsSet)]
+          );
+          const existingByKey = new Set();
+          const existingByName = new Set();
+          for (const er of existingRows) {
+            const erKey = String(er.product_key || '').trim();
+            const erNorm = String(er.norm_name || '').trim();
+            if (erKey) existingByKey.add(`${er.timestamp}\0${erKey}\0${er.adjustment_type}\0${er.quantity}`);
+            if (erNorm) existingByName.add(`${er.timestamp}\0${erNorm}\0${er.adjustment_type}\0${er.quantity}`);
+          }
+
+          const toInsert = [];
+          for (const c of candidateRows) {
+            const sigKey = c.pKey ? `${c.ts}\0${c.pKey}\0${c.adjType}\0${c.qty}` : '';
+            const sigName = c.normName ? `${c.ts}\0${c.normName}\0${c.adjType}\0${c.qty}` : '';
+            if ((sigKey && existingByKey.has(sigKey)) || (sigName && existingByName.has(sigName))) {
+              continue;
             }
+            if (sigKey) existingByKey.add(sigKey);
+            if (sigName) existingByName.add(sigName);
+            toInsert.push([
+              userPhone,
+              c.pKey,
+              c.productId,
+              c.pName,
+              c.adjType,
+              c.reasonTitle,
+              c.description,
+              c.qty,
+              c.beforeQuantity,
+              c.afterQuantity,
+              c.ts,
+              c.adjustedBy
+            ]);
+          }
+          if (toInsert.length > 0) {
+            await client.query(
+              `INSERT INTO cloud_stock_adjustments (
+                user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
+                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+              )
+              SELECT t.user_phone, t.product_key, t.product_id, t.product_name, t.adjustment_type, t.reason_title,
+                     t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by
+              FROM unnest(
+                $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[],
+                $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[]
+              ) AS t(
+                user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
+                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+              )`,
+              Array.from({ length: 12 }, (_, idx) => toInsert.map(r => r[idx]))
+            );
+            syncedCount = toInsert.length;
           }
         });
       }
@@ -7762,7 +8847,10 @@ const server = http.createServer(async (req, res) => {
       if (!auth) return;
       const userPhone = auth.tenantPhone;
 
-      await recalculateUserProductStock(pool, userPhone);
+      await withTransaction(async (client) => {
+        await acquireVoucherSyncLock(client, userPhone);
+        await recalculateUserProductStock(client, userPhone);
+      });
 
       const [
         vouchersRes,
@@ -7954,20 +9042,103 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
       if (!res.headersSent) {
-        return sendJson(res, err.statusCode, {
-          success: false,
-          message: err.clientMessage || 'Invalid request'
-        });
+        sendJson(
+          res,
+          err.statusCode,
+          {
+            success: false,
+            message: err.clientMessage || 'Invalid request'
+          },
+          err.closeConnection ? { Connection: 'close' } : null
+        );
+      } else {
+        try { res.end(); } catch (_) {}
       }
-      try { res.end(); } catch (_) {}
+      if (err.closeConnection) {
+        try { req.destroy(); } catch (_) {}
+      }
       return;
     }
-    console.error('[Server Error]', err && err.stack ? err.stack : err);
+    console.error('[Server Error]', formatSafeError(err));
     if (!res.headersSent) {
       return sendJson(res, 500, { success: false, message: 'Server error occurred' });
     }
     try { res.end(); } catch (_) {}
   }
+});
+
+server.keepAliveTimeout = 65 * 1000;
+server.headersTimeout = 66 * 1000;
+server.requestTimeout = 5 * 60 * 1000;
+
+server.on('error', (err) => {
+  console.error('[HTTP Server Error]', formatSafeError(err));
+  if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES' || err.code === 'EADDRNOTAVAIL')) {
+    shutdownGracefully('server_listen_error', 1);
+  }
+});
+
+server.on('clientError', (err, socket) => {
+  if (!socket || socket.destroyed || !socket.writable) return;
+  if (err && err.code === 'ECONNRESET') return;
+  try {
+    socket.end('HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"success":false,"message":"Bad request"}');
+  } catch (_) {
+    try { socket.destroy(); } catch (_) {}
+  }
+});
+
+let isShuttingDown = false;
+let backupCronTimer = null;
+let startupBackupTimer = null;
+
+async function shutdownGracefully(signal, exitCode = 0) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[SHUTDOWN] Received ${signal}. Closing HTTP server and PostgreSQL pool...`);
+
+  if (ratePruneTimer) clearInterval(ratePruneTimer);
+  if (backupCronTimer) clearInterval(backupCronTimer);
+  if (startupBackupTimer) clearTimeout(startupBackupTimer);
+
+  const forceExitTimer = setTimeout(() => {
+    console.error('[SHUTDOWN] Timed out waiting for connections/pool to close. Forcing exit.');
+    process.exit(exitCode || 1);
+  }, 10 * 1000);
+  forceExitTimer.unref();
+
+  try {
+    await new Promise((resolve) => {
+      if (!server.listening) return resolve();
+      server.close(() => resolve());
+      if (typeof server.closeIdleConnections === 'function') {
+        server.closeIdleConnections();
+      }
+    });
+  } catch (closeErr) {
+    console.error('[SHUTDOWN] Error closing HTTP server:', formatSafeError(closeErr));
+  }
+
+  try {
+    await pool.end();
+  } catch (poolErr) {
+    console.error('[SHUTDOWN] Error closing PostgreSQL pool:', formatSafeError(poolErr));
+  }
+
+  clearTimeout(forceExitTimer);
+  process.exit(exitCode);
+}
+
+process.on('SIGINT', () => shutdownGracefully('SIGINT', 0));
+process.on('SIGTERM', () => shutdownGracefully('SIGTERM', 0));
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process UnhandledRejection]', formatSafeError(reason));
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Process UncaughtException]', formatSafeError(err));
+  shutdownGracefully('uncaughtException', 1);
 });
 
 // Telegram Auto Backup Scheduler (checks every 60 seconds for 02:00 AM MMT + automatic retry/catch-up if offline)
@@ -7985,6 +9156,7 @@ async function setAppSettingValue(key, value, timestampMs = Date.now()) {
 }
 
 async function runScheduledBackupCheck() {
+  if (isShuttingDown) return;
   const nowMs = Date.now();
   if (nowMs - lastCleanupCheckAt >= 60 * 60 * 1000) {
     lastCleanupCheckAt = nowMs;
@@ -7997,6 +9169,7 @@ async function runScheduledBackupCheck() {
     const tg = await getTelegramSettings(pool);
     if (!tg.telegramBotToken || !tg.telegramChatId) return;
 
+    const intervalDays = Math.max(1, Number(tg.telegramBackupIntervalDays) || 7);
     const lastRunMmtDay = tg.telegramBackupLastRun > 0
       ? getMyanmarTimeParts(tg.telegramBackupLastRun).dayNumber
       : 0;
@@ -8004,9 +9177,9 @@ async function runScheduledBackupCheck() {
       ? Infinity
       : (mmt.dayNumber - lastRunMmtDay);
 
-    const isScheduledWindowNow = (mmt.hour === 2) && (daysSinceLastRun >= tg.telegramBackupIntervalDays);
-    const hasPendingRetry = (tg.telegramBackupPendingDay > 0) && (lastRunMmtDay < tg.telegramBackupPendingDay || daysSinceLastRun >= tg.telegramBackupIntervalDays);
-    const hasMissedEarlierToday = (tg.telegramBackupLastRun > 0) && (mmt.hour >= 2) && (daysSinceLastRun >= tg.telegramBackupIntervalDays);
+    const isScheduledWindowNow = (mmt.hour === 2) && (daysSinceLastRun >= intervalDays);
+    const hasPendingRetry = (tg.telegramBackupPendingDay > 0) && (lastRunMmtDay < tg.telegramBackupPendingDay || daysSinceLastRun >= intervalDays);
+    const hasMissedEarlierToday = (tg.telegramBackupLastRun > 0) && (mmt.hour >= 2) && (daysSinceLastRun >= intervalDays);
 
     if (!isScheduledWindowNow && !hasPendingRetry && !hasMissedEarlierToday) {
       return;
@@ -8030,8 +9203,8 @@ async function runScheduledBackupCheck() {
 
     try {
       const caption = isRetryRun
-        ? `🤖 UN POS Automated Database Backup (.json.gz)\n🔄 Auto-Retry / Catch-Up Sent: ${mmt.formatted}\n⚙️ Schedule: Every ${tg.telegramBackupIntervalDays} day(s) at 02:00 AM MMT\n🗑️ VPS retention: 3 days`
-        : `🤖 UN POS Automated Database Backup (.json.gz)\n📅 Date: ${mmt.formatted}\n⚙️ Schedule: Every ${tg.telegramBackupIntervalDays} day(s) at 02:00 AM MMT\n🗑️ VPS retention: 3 days`;
+        ? `🤖 UN POS Automated Database Backup (.json.gz)\n🔄 Auto-Retry / Catch-Up Sent: ${mmt.formatted}\n⚙️ Schedule: Every ${intervalDays} day(s) at 02:00 AM MMT\n🗑️ VPS retention: 3 days`
+        : `🤖 UN POS Automated Database Backup (.json.gz)\n📅 Date: ${mmt.formatted}\n⚙️ Schedule: Every ${intervalDays} day(s) at 02:00 AM MMT\n🗑️ VPS retention: 3 days`;
 
       await sendBackupToTelegram(
         tg.telegramBotToken,
@@ -8048,23 +9221,25 @@ async function runScheduledBackupCheck() {
       if (sendErr && sendErr.backupFileName) {
         await setAppSettingValue('telegram_backup_pending_file', sendErr.backupFileName, nowMs).catch(() => {});
       }
-      console.error(`[TELEGRAM CRON RETRY SCHEDULED] Backup send failed (${sendErr.message}). Will retry automatically every 2 minutes.`);
+      console.error(`[TELEGRAM CRON RETRY SCHEDULED] Backup send failed (${redactSensitiveText(sendErr?.message || sendErr)}). Will retry automatically every 2 minutes.`);
     }
   } catch (err) {
-    console.error('[TELEGRAM CRON ERROR]', err.message);
+    console.error('[TELEGRAM CRON ERROR]', formatSafeError(err));
   } finally {
     isAutoBackupRunning = false;
   }
 }
 
-setInterval(runScheduledBackupCheck, 60 * 1000).unref();
+backupCronTimer = setInterval(runScheduledBackupCheck, 60 * 1000);
+backupCronTimer.unref();
 
 initDatabase()
   .then(() => {
     cleanupOldBackups();
     lastCleanupCheckAt = Date.now();
     // Catch up immediately on startup if a 02:00 AM MMT backup was missed/pending due to outage or restart
-    setTimeout(runScheduledBackupCheck, 15 * 1000).unref();
+    startupBackupTimer = setTimeout(runScheduledBackupCheck, 15 * 1000);
+    startupBackupTimer.unref();
     server.listen(PORT, '0.0.0.0', () => {
       console.log(`====================================================`);
       console.log(`  UN POS Backend Server is running!`);
@@ -8075,6 +9250,6 @@ initDatabase()
     });
   })
   .catch((err) => {
-    console.error('[FATAL] Could not initialize PostgreSQL database:', err.message);
-    process.exit(1);
+    console.error('[FATAL] Could not initialize PostgreSQL database:', formatSafeError(err));
+    pool.end().catch(() => {}).finally(() => process.exit(1));
   });
