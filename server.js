@@ -425,6 +425,15 @@ async function initDatabase() {
       );
     }
 
+    const envAdminUser = String(process.env.ADMIN_USER || '').trim();
+    if (envAdminUser) {
+      await client.query(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('admin_username', $1, $2)
+         ON CONFLICT (key) DO NOTHING`,
+        [envAdminUser, Date.now()]
+      );
+    }
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS cloud_products (
         user_phone TEXT NOT NULL,
@@ -4117,6 +4126,12 @@ const server = http.createServer(async (req, res) => {
       return (rows[0] && rows[0].value) || process.env.ADMIN_PASS || '';
     }
 
+    async function getAdminUsername() {
+      const { rows } = await pool.query(`SELECT value FROM app_settings WHERE key = 'admin_username' LIMIT 1`);
+      const stored = String(rows[0]?.value || '').trim();
+      return stored || String(process.env.ADMIN_USER || 'admin').trim() || 'admin';
+    }
+
     // Admin: Check whether first-run Admin password setup is required (GET /api/admin/bootstrap-status)
     if (pathname === '/api/admin/bootstrap-status' && method === 'GET') {
       const stored = await getAdminPassword();
@@ -4148,6 +4163,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       const body = await parseJsonBody(req);
+      const rawUsername = body?.username !== undefined ? String(body.username || '').trim() : '';
+      if (rawUsername && (rawUsername.length < 3 || rawUsername.length > 64 || /\s/.test(rawUsername))) {
+        return sendJson(res, 400, {
+          success: false,
+          message: 'Admin Username သည် အနည်းဆုံး ၃ လုံးမှ ၆၄ လုံးအတွင်း (Space မပါဘဲ) ဖြစ်ရပါမည်'
+        });
+      }
       const newPassword = String(body?.password || '');
       if (newPassword.length < 6) {
         return sendJson(res, 400, {
@@ -4157,21 +4179,32 @@ const server = http.createServer(async (req, res) => {
       }
 
       const hashed = hashPassword(newPassword);
-      const insertRes = await pool.query(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('admin_password', $1, $2)
-         ON CONFLICT (key) DO NOTHING
-         RETURNING key`,
-        [hashed, Date.now()]
-      );
-      if (insertRes.rows.length === 0) {
+      const adminUser = rawUsername || (await getAdminUsername());
+      const setupOk = await withTransaction(async (client) => {
+        const now = Date.now();
+        const insertRes = await client.query(
+          `INSERT INTO app_settings (key, value, updated_at)
+           VALUES ('admin_password', $1, $2)
+           ON CONFLICT (key) DO NOTHING
+           RETURNING key`,
+          [hashed, now]
+        );
+        if (insertRes.rows.length === 0) return false;
+        await client.query(
+          `INSERT INTO app_settings (key, value, updated_at)
+           VALUES ('admin_username', $1, $2)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+          [adminUser, now]
+        );
+        return true;
+      });
+      if (!setupOk) {
         return sendJson(res, 403, {
           success: false,
           message: 'Admin စကားဝှက် သတ်မှတ်ထားပြီးသားဖြစ်ပါသည်'
         });
       }
 
-      const adminUser = process.env.ADMIN_USER || 'admin';
       const session = await createAdminSession(adminUser, req);
       return sendJson(res, 200, {
         success: true,
@@ -4196,7 +4229,7 @@ const server = http.createServer(async (req, res) => {
 
       const body = await parseJsonBody(req);
       const { username, password } = body;
-      const adminUser = process.env.ADMIN_USER || 'admin';
+      const adminUser = await getAdminUsername();
       const adminPassStored = await getAdminPassword();
       if (!adminPassStored) {
         return sendJson(res, 503, {
@@ -4206,7 +4239,7 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const uA = Buffer.from(String(username || ''), 'utf8');
+      const uA = Buffer.from(String(username || '').trim(), 'utf8');
       const uB = Buffer.from(adminUser, 'utf8');
       const userMatches = uA.length === uB.length && crypto.timingSafeEqual(uA, uB);
 
@@ -4240,9 +4273,10 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/admin/verify' && method === 'GET') {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
+      const currentAdminUser = await getAdminUsername();
       return sendJson(res, 200, {
         success: true,
-        username: adminAuth.session.username,
+        username: currentAdminUser || adminAuth.session.username,
         expiresAt: Number(adminAuth.session.expires_at) || 0
       });
     }
@@ -4256,31 +4290,86 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, message: 'Admin Logged out' });
     }
 
-    // Admin: Change Admin Password (POST /api/admin/change-admin-password)
-    if (pathname === '/api/admin/change-admin-password' && method === 'POST') {
+    // Admin: Change Admin Username & Password (POST /api/admin/change-admin-password or /api/admin/change-admin-credentials)
+    if ((pathname === '/api/admin/change-admin-password' || pathname === '/api/admin/change-admin-credentials') && method === 'POST') {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
       const body = await parseJsonBody(req);
-      const { oldPassword, newPassword } = body;
-      const cleanNewPass = typeof newPassword === 'string' ? newPassword : String(newPassword ?? '');
+      const { oldPassword, newPassword, newUsername, username } = body || {};
       const currentAdminPass = await getAdminPassword();
+      const currentAdminUser = await getAdminUsername();
 
       if (!verifyPassword(oldPassword, currentAdminPass)) {
         return sendJson(res, 400, { success: false, message: 'လက်ရှိ Admin စကားဝှက် မှားယွင်းနေပါသည်' });
       }
-      if (!cleanNewPass || cleanNewPass.length < 4) {
+
+      const hasUsernameField = newUsername !== undefined || username !== undefined;
+      const cleanNewUsername = hasUsernameField
+        ? String(newUsername !== undefined ? newUsername : username).trim()
+        : '';
+      if (hasUsernameField) {
+        if (!cleanNewUsername || cleanNewUsername.length < 3 || cleanNewUsername.length > 64 || /\s/.test(cleanNewUsername)) {
+          return sendJson(res, 400, {
+            success: false,
+            message: 'Admin Username သည် အနည်းဆုံး ၃ လုံးမှ ၆၄ လုံးအတွင်း (Space မပါဘဲ) ဖြစ်ရပါမည်'
+          });
+        }
+      }
+
+      const cleanNewPass = (newPassword !== undefined && newPassword !== null) ? String(newPassword) : '';
+      if (cleanNewPass.length > 0 && cleanNewPass.length < 4) {
         return sendJson(res, 400, { success: false, message: 'စကားဝှက်အသစ်သည် အနည်းဆုံး ၄ လုံး ရှိရပါမည်' });
       }
 
-      await pool.query(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('admin_password', $1, $2)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-        [hashPassword(cleanNewPass), Date.now()]
-      );
-      await pool.query(`DELETE FROM admin_sessions WHERE token_hash <> $1`, [adminAuth.tokenHash]).catch(() => {});
-      return sendJson(res, 200, { success: true, message: 'Admin စကားဝှက်ကို အောင်မြင်စွာ ပြောင်းလဲပြီးပါပြီ' });
+      const usernameChanged = Boolean(cleanNewUsername && cleanNewUsername !== currentAdminUser);
+      const passwordChanged = cleanNewPass.length > 0;
+      if (!usernameChanged && !passwordChanged) {
+        return sendJson(res, 400, {
+          success: false,
+          message: 'ပြောင်းလဲမည့် Username အသစ် သို့မဟုတ် Password အသစ် ထည့်သွင်းပါ'
+        });
+      }
+
+      const finalUsername = usernameChanged ? cleanNewUsername : currentAdminUser;
+      const now = Date.now();
+      await withTransaction(async (client) => {
+        if (usernameChanged) {
+          await client.query(
+            `INSERT INTO app_settings (key, value, updated_at)
+             VALUES ('admin_username', $1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+            [finalUsername, now]
+          );
+          await client.query(
+            `UPDATE admin_sessions SET username = $1 WHERE token_hash = $2`,
+            [finalUsername, adminAuth.tokenHash]
+          );
+        }
+        if (passwordChanged) {
+          await client.query(
+            `INSERT INTO app_settings (key, value, updated_at)
+             VALUES ('admin_password', $1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+            [hashPassword(cleanNewPass), now]
+          );
+        }
+        await client.query(`DELETE FROM admin_sessions WHERE token_hash <> $1`, [adminAuth.tokenHash]);
+      });
+
+      const msg = (usernameChanged && passwordChanged)
+        ? 'Admin Username နှင့် စကားဝှက်ကို အောင်မြင်စွာ ပြောင်းလဲပြီးပါပြီ'
+        : (usernameChanged
+          ? 'Admin Username ကို အောင်မြင်စွာ ပြောင်းလဲပြီးပါပြီ'
+          : 'Admin စကားဝှက်ကို အောင်မြင်စွာ ပြောင်းလဲပြီးပါပြီ');
+
+      return sendJson(res, 200, {
+        success: true,
+        username: finalUsername,
+        usernameChanged,
+        passwordChanged,
+        message: msg
+      });
     }
 
     // Admin: Get / Update System Settings (GET / POST /api/admin/settings)
@@ -4288,11 +4377,15 @@ const server = http.createServer(async (req, res) => {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
-      const trialEnabled = await getTrialEnabledSetting(pool);
-      const tg = await getTelegramSettings(pool);
-      const sc = await getSupportContactSettings(pool);
+      const [trialEnabled, tg, sc, adminUsername] = await Promise.all([
+        getTrialEnabledSetting(pool),
+        getTelegramSettings(pool),
+        getSupportContactSettings(pool),
+        getAdminUsername()
+      ]);
       return sendJson(res, 200, {
         success: true,
+        adminUsername,
         trialEnabled,
         telegramBotToken: tg.telegramBotToken,
         telegramChatId: tg.telegramChatId,
