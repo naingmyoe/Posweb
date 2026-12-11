@@ -817,7 +817,7 @@ async function recalculateUserProductStock(dbClient, userPhone) {
   await deduplicateUserCloudProducts(dbClient, userPhone);
 
   const { rows: products } = await dbClient.query(
-    `SELECT product_key, product_id, name, quantity, initial_quantity
+    `SELECT product_key, product_id, name, quantity, initial_quantity, track_stock
      FROM cloud_products
      WHERE user_phone = $1`,
     [userPhone]
@@ -905,6 +905,7 @@ async function recalculateUserProductStock(dbClient, userPhone) {
   const keysToUpdate = [];
   const qtysToUpdate = [];
   for (const p of products) {
+    if (p.track_stock === false) continue;
     const sold = salesQtyMap[p.product_key] || 0;
     const purchased = purchaseQtyMap[p.product_key] || 0;
     const baseline = Number(p.initial_quantity !== null && p.initial_quantity !== undefined ? p.initial_quantity : p.quantity) || 0;
@@ -7269,15 +7270,21 @@ const server = http.createServer(async (req, res) => {
               );
             }
 
+            const nextTrackStock = p.trackStock !== undefined ? !!p.trackStock : existing.track_stock;
             const oldQty = Number(existing.quantity) || 0;
             let newInitialQty = Number(existing.initial_quantity !== null && existing.initial_quantity !== undefined ? existing.initial_quantity : oldQty) || 0;
             let newQty = oldQty;
             const incomingQty = (p.quantity !== undefined && p.quantity !== null) ? Number(p.quantity) : oldQty;
 
             if (p.isManualStockAdjustment === true && incomingQty !== oldQty && !isNaN(incomingQty)) {
-              const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, existing.product_id || pId, pName, targetProductKey);
-              newInitialQty = incomingQty + soldSoFar - purchasedSoFar;
-              newQty = Math.trunc(incomingQty);
+              if (nextTrackStock === false) {
+                newInitialQty = Math.trunc(incomingQty);
+                newQty = Math.trunc(incomingQty);
+              } else {
+                const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, existing.product_id || pId, pName, targetProductKey);
+                newInitialQty = incomingQty + soldSoFar - purchasedSoFar;
+                newQty = Math.trunc(incomingQty);
+              }
             }
 
             const finalUnitPrices = incomingUnitPrices !== null
@@ -7346,11 +7353,15 @@ const server = http.createServer(async (req, res) => {
               newKey = `prd_${crypto.randomUUID()}`;
             }
 
+            const incomingTrackStock = p.trackStock !== undefined ? !!p.trackStock : true;
             const incomingQty = Math.trunc(Number(p.quantity) || 0);
             // Back-calculate baseline initial_quantity so offline-created products synced alongside
             // Step-1 vouchers NEVER double-add purchases or double-subtract sales!
-            const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, pId, pName, newKey);
-            const initialQty = incomingQty + soldSoFar - purchasedSoFar;
+            let initialQty = incomingQty;
+            if (incomingTrackStock) {
+              const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, pId, pName, newKey);
+              initialQty = incomingQty + soldSoFar - purchasedSoFar;
+            }
             const finalUnitPrices = incomingUnitPrices !== null ? incomingUnitPrices : [];
             await client.query(
               `INSERT INTO cloud_products (
@@ -7448,9 +7459,12 @@ const server = http.createServer(async (req, res) => {
             const pName = productName ? String(productName).trim() : '';
             const target = await findCloudProductByIdentity(client, userPhone, { productKey: pKey, productName: pName, productId: pId });
             if (target) {
-              const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, target.product_id || pId, target.name || pName, target.product_key);
-              const adjustedBaseline = incomingQty + soldSoFar - purchasedSoFar;
               const safeQty = Math.trunc(incomingQty);
+              let adjustedBaseline = safeQty;
+              if (target.track_stock !== false) {
+                const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, target.product_id || pId, target.name || pName, target.product_key);
+                adjustedBaseline = incomingQty + soldSoFar - purchasedSoFar;
+              }
               const alertQty = newAlertQuantity !== undefined ? (Number(newAlertQuantity) || 0) : target.alert_quantity;
 
               await client.query(
@@ -7995,7 +8009,7 @@ const server = http.createServer(async (req, res) => {
                 mirroredProducts.map(mp => mp.trackStock),
                 mirroredProducts.map(mp => mp.barcode),
                 mirroredProducts.map(mp => mp.targetQty),
-                mirroredProducts.map(mp => Math.trunc(mp.targetQty + (soldByKey[mp.productKey] || 0) - (purchasedByKey[mp.productKey] || 0))),
+                mirroredProducts.map(mp => mp.trackStock ? Math.trunc(mp.targetQty + (soldByKey[mp.productKey] || 0) - (purchasedByKey[mp.productKey] || 0)) : mp.targetQty),
                 mirroredProducts.map(mp => mp.alertQuantity),
                 mirroredProducts.map(mp => mp.imageUri),
                 mirroredProducts.map(mp => mp.expireDate),
