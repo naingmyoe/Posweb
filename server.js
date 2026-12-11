@@ -908,7 +908,7 @@ async function recalculateUserProductStock(dbClient, userPhone) {
     const sold = salesQtyMap[p.product_key] || 0;
     const purchased = purchaseQtyMap[p.product_key] || 0;
     const baseline = Number(p.initial_quantity !== null && p.initial_quantity !== undefined ? p.initial_quantity : p.quantity) || 0;
-    const finalStock = Math.max(0, baseline + purchased - sold);
+    const finalStock = baseline + purchased - sold;
 
     if (finalStock !== Number(p.quantity)) {
       keysToUpdate.push(p.product_key);
@@ -7277,7 +7277,7 @@ const server = http.createServer(async (req, res) => {
             if (p.isManualStockAdjustment === true && incomingQty !== oldQty && !isNaN(incomingQty)) {
               const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, existing.product_id || pId, pName, targetProductKey);
               newInitialQty = incomingQty + soldSoFar - purchasedSoFar;
-              newQty = Math.max(0, incomingQty);
+              newQty = Math.trunc(incomingQty);
             }
 
             const finalUnitPrices = incomingUnitPrices !== null
@@ -7346,7 +7346,7 @@ const server = http.createServer(async (req, res) => {
               newKey = `prd_${crypto.randomUUID()}`;
             }
 
-            const incomingQty = Math.max(0, Number(p.quantity) || 0);
+            const incomingQty = Math.trunc(Number(p.quantity) || 0);
             // Back-calculate baseline initial_quantity so offline-created products synced alongside
             // Step-1 vouchers NEVER double-add purchases or double-subtract sales!
             const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, pId, pName, newKey);
@@ -7450,7 +7450,7 @@ const server = http.createServer(async (req, res) => {
             if (target) {
               const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, target.product_id || pId, target.name || pName, target.product_key);
               const adjustedBaseline = incomingQty + soldSoFar - purchasedSoFar;
-              const safeQty = Math.max(0, incomingQty);
+              const safeQty = Math.trunc(incomingQty);
               const alertQty = newAlertQuantity !== undefined ? (Number(newAlertQuantity) || 0) : target.alert_quantity;
 
               await client.query(
@@ -7875,7 +7875,7 @@ const server = http.createServer(async (req, res) => {
             }
             seenKeys.add(k);
 
-            const targetQty = Math.max(0, Math.trunc(Number(p.quantity) || 0));
+            const targetQty = Math.trunc(Number(p.quantity) || 0);
             const entry = {
               productKey: k,
               pId,
