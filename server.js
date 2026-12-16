@@ -1136,6 +1136,31 @@ async function resolveTenantPhone(dbClient, phone) {
   return u.phone_no;
 }
 
+async function resolveTenantPhoneForAdmin(dbClient, phone) {
+  const clean = String(phone || '').trim();
+  if (!clean) return null;
+  const { rows } = await dbClient.query(
+    `SELECT phone_no, role, admin_phone FROM users WHERE phone_no = $1 LIMIT 1`,
+    [clean]
+  );
+  const u = rows[0];
+  if (!u) return clean;
+  if ((u.role || '').toUpperCase() === 'CASHIER' && u.admin_phone) {
+    return u.admin_phone;
+  }
+  return u.phone_no;
+}
+
+function parseTrackStockFlag(raw, fallback = true) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'false' || s === '0' || s === 'off' || s === 'no') return false;
+  if (s === 'true' || s === '1' || s === 'on' || s === 'yes') return true;
+  return Boolean(raw);
+}
+
 async function getAccountHierarchySnapshot(dbClient = pool) {
   const { rows: allUsers } = await dbClient.query(
     `SELECT phone_no, username, business_name, role, admin_phone, status, devices, device_id FROM users`
@@ -2042,8 +2067,8 @@ async function upsertVoucherAndItems(client, userPhone, v, items) {
   const paymentMethod = v.paymentMethod || v.payment_method || 'CASH';
   const isCompleted = (v.isCompleted === undefined && v.is_completed === undefined)
     ? true
-    : (v.isCompleted === true || v.isCompleted === 1 || v.is_completed === 1);
-  const isPurchase = (v.isPurchase === true || v.isPurchase === 1 || v.is_purchase === 1);
+    : (v.isCompleted === true || v.isCompleted === 1 || v.is_completed === 1 || v.is_completed === true);
+  const isPurchase = (v.isPurchase === true || v.isPurchase === 1 || v.is_purchase === 1 || v.is_purchase === true);
   const paidAmount = Number(v.paidAmount !== undefined ? v.paidAmount : v.paid_amount) || 0;
   const changeAmount = Number(v.changeAmount !== undefined ? v.changeAmount : v.change_amount) || 0;
   const balanceAmount = Number(v.balanceAmount !== undefined ? v.balanceAmount : v.balance_amount) || 0;
@@ -2126,15 +2151,15 @@ async function upsertVouchersBatch(dbClient, rows) {
     )
     SELECT t.user_phone, t.receipt_no, t.timestamp, t.cashier_name, t.total_amount, t.total_items,
            t.customer_name, t.payment_method, t.is_completed, t.is_purchase, t.paid_amount,
-           t.change_amount, t.balance_amount, t.discount, t.fee, t.note, t.updated_at, FALSE
+           t.change_amount, t.balance_amount, t.discount, t.fee, t.note, t.updated_at, t.is_deleted
     FROM unnest(
       $1::text[], $2::text[], $3::bigint[], $4::text[], $5::double precision[], $6::integer[],
       $7::text[], $8::text[], $9::boolean[], $10::boolean[], $11::double precision[],
-      $12::double precision[], $13::double precision[], $14::double precision[], $15::double precision[], $16::text[], $17::bigint[]
+      $12::double precision[], $13::double precision[], $14::double precision[], $15::double precision[], $16::text[], $17::bigint[], $18::boolean[]
     ) AS t(
       user_phone, receipt_no, timestamp, cashier_name, total_amount, total_items,
       customer_name, payment_method, is_completed, is_purchase, paid_amount,
-      change_amount, balance_amount, discount, fee, note, updated_at
+      change_amount, balance_amount, discount, fee, note, updated_at, is_deleted
     )
     ON CONFLICT (user_phone, receipt_no) DO UPDATE SET
       timestamp = EXCLUDED.timestamp,
@@ -2152,7 +2177,7 @@ async function upsertVouchersBatch(dbClient, rows) {
       fee = EXCLUDED.fee,
       note = EXCLUDED.note,
       updated_at = EXCLUDED.updated_at,
-      is_deleted = FALSE`,
+      is_deleted = EXCLUDED.is_deleted`,
     [
       uniqueRows.map(r => String(r.userPhone)),
       uniqueRows.map(r => String(r.receiptNo)),
@@ -2170,7 +2195,8 @@ async function upsertVouchersBatch(dbClient, rows) {
       uniqueRows.map(r => Number(r.discount) || 0),
       uniqueRows.map(r => Number(r.fee) || 0),
       uniqueRows.map(r => String(r.note || '')),
-      uniqueRows.map(r => Math.trunc(Number(r.updatedAt) || now))
+      uniqueRows.map(r => Math.trunc(Number(r.updatedAt) || now)),
+      uniqueRows.map(r => Boolean(r.isDeleted))
     ]
   );
 }
@@ -2799,6 +2825,7 @@ const server = http.createServer(async (req, res) => {
         a02: { method: 'POST', path: '/api/register' },
         a03: { method: 'POST', path: '/api/check-status' },
         a04: { method: 'POST', path: '/api/change-password' },
+        a05: { method: 'GET', path: '/api/support-contacts' },
         b01: { method: 'POST', path: '/api/branches/data' },
         f01: { method: 'POST', path: '/api/join-cashier' },
         f02: { method: 'POST', path: '/api/join-manager' },
@@ -3971,13 +3998,14 @@ const server = http.createServer(async (req, res) => {
     // 3. Login (POST /api/login)
     if (pathname === '/api/login' && method === 'POST') {
       const body = await parseJsonBody(req);
-      const { phoneNo, password, deviceId, phoneModel } = body;
+      const { password, deviceId, phoneModel } = body;
+      const phoneNo = String(body.phoneNo || '').trim();
 
       if (!phoneNo || !password) {
         return sendJson(res, 400, { success: false, message: 'ဖုန်းနံပါတ် နှင့် Password ဖြည့်ပါ' });
       }
 
-      const rateKey = `login:${getClientIp(req)}:${String(phoneNo).trim()}`;
+      const rateKey = `login:${getClientIp(req)}:${phoneNo}`;
       const rateCheck = checkRateLimit(rateKey, 10, 10 * 60 * 1000);
       if (rateCheck.blocked) {
         return sendRateLimitedJson(
@@ -4206,7 +4234,8 @@ const server = http.createServer(async (req, res) => {
     // Self Delete User (POST /api/delete-user)
     if (pathname === '/api/delete-user' && method === 'POST') {
       const body = await parseJsonBody(req);
-      const { phoneNo, password } = body;
+      const { password } = body;
+      const phoneNo = String(body.phoneNo || '').trim();
       const auth = await authenticateSyncOrUserRequest(req, res, phoneNo, { allowExpired: true });
       if (!auth) return;
       if (!phoneNo || !password) {
@@ -5358,7 +5387,7 @@ const server = http.createServer(async (req, res) => {
       if (!adminAuth) return;
 
       const body = await parseJsonBody(req);
-      const { phoneNo } = body;
+      const phoneNo = String(body.phoneNo || '').trim();
       if (!phoneNo) {
         return sendJson(res, 404, { success: false, message: 'အကောင့် ရှာမတွေ့ပါ' });
       }
@@ -5747,7 +5776,7 @@ const server = http.createServer(async (req, res) => {
           Number(p.selling_price) || 0,
           String(p.unit || ''),
           String(p.note || ''),
-          p.track_stock !== false,
+          parseTrackStockFlag(p.track_stock !== undefined ? p.track_stock : p.trackStock, true),
           String(p.barcode || ''),
           Math.trunc(Number(p.quantity) || 0),
           Math.trunc(Number(p.initial_quantity !== undefined && p.initial_quantity !== null ? p.initial_quantity : p.quantity) || 0),
@@ -5756,7 +5785,8 @@ const server = http.createServer(async (req, res) => {
           Math.trunc(Number(p.expire_date !== undefined ? p.expire_date : p.expireDate) || 0),
           Math.trunc(p.expire_alert_days !== undefined ? (Number(p.expire_alert_days) || 0) : (p.expireAlertDays !== undefined ? (Number(p.expireAlertDays) || 0) : 30)),
           JSON.stringify(restoredUnitPrices),
-          Math.trunc(Number(p.updated_at) || nowFallback)
+          Math.trunc(Number(p.updated_at) || nowFallback),
+          Boolean(p.is_deleted)
         ]);
       }
       if (productMap.size > 0) {
@@ -5765,19 +5795,19 @@ const server = http.createServer(async (req, res) => {
           `INSERT INTO cloud_products (
             user_phone, product_key, product_id, name, group_name, purchase_price,
             selling_price, unit, note, track_stock, barcode, quantity,
-            initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
+            initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at, is_deleted
           )
           SELECT t.user_phone, t.product_key, t.product_id, t.name, t.group_name, t.purchase_price,
                  t.selling_price, t.unit, t.note, t.track_stock, t.barcode, t.quantity,
-                 t.initial_quantity, t.alert_quantity, t.image_uri, t.expire_date, t.expire_alert_days, t.unit_prices, t.updated_at
+                 t.initial_quantity, t.alert_quantity, t.image_uri, t.expire_date, t.expire_alert_days, t.unit_prices, t.updated_at, t.is_deleted
           FROM unnest(
             $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::double precision[],
             $7::double precision[], $8::text[], $9::text[], $10::boolean[], $11::text[], $12::integer[],
-            $13::integer[], $14::integer[], $15::text[], $16::bigint[], $17::integer[], $18::jsonb[], $19::bigint[]
+            $13::integer[], $14::integer[], $15::text[], $16::bigint[], $17::integer[], $18::jsonb[], $19::bigint[], $20::boolean[]
           ) AS t(
             user_phone, product_key, product_id, name, group_name, purchase_price,
             selling_price, unit, note, track_stock, barcode, quantity,
-            initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
+            initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at, is_deleted
           )
           ON CONFLICT (user_phone, product_key) DO UPDATE SET
             product_id = EXCLUDED.product_id, name = EXCLUDED.name, group_name = EXCLUDED.group_name,
@@ -5787,8 +5817,8 @@ const server = http.createServer(async (req, res) => {
             initial_quantity = EXCLUDED.initial_quantity, alert_quantity = EXCLUDED.alert_quantity,
             image_uri = EXCLUDED.image_uri, expire_date = EXCLUDED.expire_date,
             expire_alert_days = EXCLUDED.expire_alert_days,
-            unit_prices = EXCLUDED.unit_prices, updated_at = EXCLUDED.updated_at`,
-          Array.from({ length: 19 }, (_, idx) => pRows.map(r => r[idx]))
+            unit_prices = EXCLUDED.unit_prices, updated_at = EXCLUDED.updated_at, is_deleted = EXCLUDED.is_deleted`,
+          Array.from({ length: 20 }, (_, idx) => pRows.map(r => r[idx]))
         );
       }
 
@@ -5813,7 +5843,9 @@ const server = http.createServer(async (req, res) => {
           balanceAmount: Number(v.balance_amount) || 0,
           discount: Number(v.discount) || 0,
           fee: Number(v.fee) || 0,
-          note: v.note || ''
+          note: v.note || '',
+          updatedAt: Math.trunc(Number(v.updated_at) || nowFallback),
+          isDeleted: Boolean(v.is_deleted)
         });
       }
       if (voucherRows.length > 0) {
@@ -5953,19 +5985,21 @@ const server = http.createServer(async (req, res) => {
           String(ex.note || ''),
           Math.trunc(Number(ex.timestamp) || nowFallback),
           String(ex.date_string || ''),
-          String(ex.time_string || '')
+          String(ex.time_string || ''),
+          Math.trunc(Number(ex.updated_at) || nowFallback),
+          Boolean(ex.is_deleted)
         ]);
       }
       if (expRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_expenses (
-            user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string
+            user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string, updated_at, is_deleted
           )
-          SELECT t.user_phone, t.category_name, t.description, t.amount, t.payment_method, t.note, t.timestamp, t.date_string, t.time_string
+          SELECT t.user_phone, t.category_name, t.description, t.amount, t.payment_method, t.note, t.timestamp, t.date_string, t.time_string, t.updated_at, t.is_deleted
           FROM unnest(
-            $1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[], $6::text[], $7::bigint[], $8::text[], $9::text[]
-          ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string)`,
-          Array.from({ length: 9 }, (_, idx) => expRows.map(r => r[idx]))
+            $1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[], $6::text[], $7::bigint[], $8::text[], $9::text[], $10::bigint[], $11::boolean[]
+          ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string, updated_at, is_deleted)`,
+          Array.from({ length: 11 }, (_, idx) => expRows.map(r => r[idx]))
         );
       }
 
@@ -5985,25 +6019,27 @@ const server = http.createServer(async (req, res) => {
           Math.trunc(Number(sa.before_quantity) || 0),
           Math.trunc(Number(sa.after_quantity) || 0),
           Math.trunc(Number(sa.timestamp) || nowFallback),
-          String(sa.adjusted_by || '')
+          String(sa.adjusted_by || ''),
+          Math.trunc(Number(sa.updated_at) || nowFallback),
+          Boolean(sa.is_deleted)
         ]);
       }
       if (adjRows.length > 0) {
         await client.query(
           `INSERT INTO cloud_stock_adjustments (
             user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-            description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+            description, quantity, before_quantity, after_quantity, timestamp, adjusted_by, updated_at, is_deleted
           )
           SELECT t.user_phone, t.product_key, t.product_id, t.product_name, t.adjustment_type, t.reason_title,
-                 t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by
+                 t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by, t.updated_at, t.is_deleted
           FROM unnest(
             $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[],
-            $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[]
+            $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[], $13::bigint[], $14::boolean[]
           ) AS t(
             user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-            description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+            description, quantity, before_quantity, after_quantity, timestamp, adjusted_by, updated_at, is_deleted
           )`,
-          Array.from({ length: 12 }, (_, idx) => adjRows.map(r => r[idx]))
+          Array.from({ length: 14 }, (_, idx) => adjRows.map(r => r[idx]))
         );
       }
 
@@ -6347,19 +6383,21 @@ const server = http.createServer(async (req, res) => {
         const { rows: existingAdminRows } = await client.query(`SELECT * FROM users WHERE phone_no = $1 LIMIT 1`, [targetPhone]);
         if (existingAdminRows.length === 0) {
           const u = backup.user || {};
+          const restoredRole = String(u.role || 'ADMIN').toUpperCase() === 'MANAGER' ? 'MANAGER' : 'ADMIN';
           await client.query(
             `INSERT INTO users (
               phone_no, username, business_name, business_type, address, role,
               password_hash, device_id, devices, device_details,
               last_login_at, last_login_device, last_login_model,
               status, join_code, admin_phone, created_at, expires_at, trial_days, max_devices
-            ) VALUES ($1,$2,$3,$4,$5,'ADMIN',$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,'','',$14,$15,$16,$17)`,
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
             [
               targetPhone,
               u.username || 'User',
               u.business_name || '',
               u.business_type || '',
               u.address || '',
+              restoredRole,
               String(u.password_hash),
               u.device_id || '',
               JSON.stringify(Array.isArray(u.devices) ? u.devices : []),
@@ -6368,6 +6406,8 @@ const server = http.createServer(async (req, res) => {
               u.last_login_device || '',
               u.last_login_model || '',
               u.status || 'on',
+              u.join_code || '',
+              restoredRole === 'MANAGER' ? (u.admin_phone || '') : '',
               Number(u.created_at) || now,
               Number(u.expires_at) || (now + SEVEN_DAYS_MS),
               Number(u.trial_days) || 7,
@@ -6734,8 +6774,8 @@ const server = http.createServer(async (req, res) => {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
-      const rawPhone = parsedUrl.query.phoneNo;
-      const userPhone = rawPhone ? await resolveTenantPhone(pool, rawPhone) : null;
+      const rawPhone = String(parsedUrl.query.phoneNo || '').trim();
+      const userPhone = rawPhone ? await resolveTenantPhoneForAdmin(pool, rawPhone) : null;
       const hierarchy = await getAccountHierarchySnapshot(pool);
 
       const { rows } = userPhone
@@ -6783,8 +6823,8 @@ const server = http.createServer(async (req, res) => {
       const adminAuth = await requireAdminAuth(req, res);
       if (!adminAuth) return;
 
-      const rawPhone = parsedUrl.query.phoneNo;
-      const userPhone = rawPhone ? await resolveTenantPhone(pool, rawPhone) : null;
+      const rawPhone = String(parsedUrl.query.phoneNo || '').trim();
+      const userPhone = rawPhone ? await resolveTenantPhoneForAdmin(pool, rawPhone) : null;
       const hierarchy = await getAccountHierarchySnapshot(pool);
 
       const { rows } = userPhone
@@ -6841,7 +6881,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { success: false, message: 'userPhone နှင့် productKey သို့မဟုတ် productName လိုအပ်ပါသည်' });
       }
 
-      const targetPhone = await resolveTenantPhone(pool, rawPhone);
+      const targetPhone = await resolveTenantPhoneForAdmin(pool, rawPhone);
+      if (!targetPhone) {
+        return sendJson(res, 400, { success: false, message: 'userPhone မမှန်ကန်ပါ' });
+      }
       const cleanUnitPrices = normalizeUnitPrices(body.unitPrices !== undefined ? body.unitPrices : body.unit_prices);
       const now = Date.now();
 
@@ -6900,7 +6943,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { success: false, message: 'userPhone နှင့် productKey သို့မဟုတ် productName လိုအပ်ပါသည်' });
       }
 
-      const targetPhone = await resolveTenantPhone(pool, rawPhone);
+      const targetPhone = await resolveTenantPhoneForAdmin(pool, rawPhone);
+      if (!targetPhone) {
+        return sendJson(res, 400, { success: false, message: 'userPhone မမှန်ကန်ပါ' });
+      }
       const removeFlag = body.remove === true || !String(body.imageBase64 || '').trim();
       const now = Date.now();
 
@@ -6971,7 +7017,7 @@ const server = http.createServer(async (req, res) => {
     // 4. Change Password (POST /api/change-password)
     if (pathname === '/api/change-password' && method === 'POST') {
       const body = await parseJsonBody(req);
-      const targetPhone = body.phoneNo || body.phone || '';
+      const targetPhone = String(body.phoneNo || body.phone || '').trim();
       const oldPassword = body.oldPassword !== undefined ? body.oldPassword : body.oldPass;
       const newPassword = body.newPassword !== undefined ? body.newPassword : body.newPass;
 
@@ -7089,8 +7135,8 @@ const server = http.createServer(async (req, res) => {
             paymentMethod: v.paymentMethod || v.payment_method || 'CASH',
             isCompleted: (v.isCompleted === undefined && v.is_completed === undefined)
               ? true
-              : (v.isCompleted === true || v.isCompleted === 1 || v.is_completed === 1),
-            isPurchase: (v.isPurchase === true || v.isPurchase === 1 || v.is_purchase === 1),
+              : (v.isCompleted === true || v.isCompleted === 1 || v.is_completed === 1 || v.is_completed === true),
+            isPurchase: (v.isPurchase === true || v.isPurchase === 1 || v.is_purchase === 1 || v.is_purchase === true),
             paidAmount: Number(v.paidAmount !== undefined ? v.paidAmount : v.paid_amount) || 0,
             changeAmount: Number(v.changeAmount !== undefined ? v.changeAmount : v.change_amount) || 0,
             balanceAmount: Number(v.balanceAmount !== undefined ? v.balanceAmount : v.balance_amount) || 0,
@@ -7408,19 +7454,21 @@ const server = http.createServer(async (req, res) => {
               );
             }
 
-            const nextTrackStock = p.trackStock !== undefined ? !!p.trackStock : existing.track_stock;
+            const rawTrack = p.trackStock !== undefined ? p.trackStock : p.track_stock;
+            const nextTrackStock = parseTrackStockFlag(rawTrack, existing.track_stock !== false);
+            const turnedTrackStockOn = existing.track_stock === false && nextTrackStock === true;
             const oldQty = Number(existing.quantity) || 0;
             let newInitialQty = Number(existing.initial_quantity !== null && existing.initial_quantity !== undefined ? existing.initial_quantity : oldQty) || 0;
             let newQty = oldQty;
             const incomingQty = (p.quantity !== undefined && p.quantity !== null) ? Number(p.quantity) : oldQty;
 
-            if (p.isManualStockAdjustment === true && incomingQty !== oldQty && !isNaN(incomingQty)) {
+            if ((turnedTrackStockOn || (p.isManualStockAdjustment === true && incomingQty !== oldQty)) && !isNaN(incomingQty)) {
               if (nextTrackStock === false) {
                 newInitialQty = Math.trunc(incomingQty);
                 newQty = Math.trunc(incomingQty);
               } else {
                 const { soldSoFar, purchasedSoFar } = await getProductTransactionDeltas(client, userPhone, existing.product_id || pId, pName, targetProductKey);
-                newInitialQty = incomingQty + soldSoFar - purchasedSoFar;
+                newInitialQty = Math.trunc(incomingQty) + soldSoFar - purchasedSoFar;
                 newQty = Math.trunc(incomingQty);
               }
             }
@@ -7464,7 +7512,7 @@ const server = http.createServer(async (req, res) => {
                 p.sellingPrice !== undefined ? Number(p.sellingPrice) : (p.selling_price !== undefined ? Number(p.selling_price) : existing.selling_price),
                 p.unit !== undefined ? p.unit : existing.unit,
                 p.note !== undefined ? p.note : existing.note,
-                p.trackStock !== undefined ? !!p.trackStock : existing.track_stock,
+                nextTrackStock,
                 p.barcode !== undefined ? p.barcode : existing.barcode,
                 newQty,
                 newInitialQty,
@@ -7493,7 +7541,7 @@ const server = http.createServer(async (req, res) => {
               newKey = `prd_${crypto.randomUUID()}`;
             }
 
-            const incomingTrackStock = p.trackStock !== undefined ? !!p.trackStock : true;
+            const incomingTrackStock = parseTrackStockFlag(p.trackStock !== undefined ? p.trackStock : p.track_stock, true);
             const incomingQty = Math.trunc(Number(p.quantity) || 0);
             // Back-calculate baseline initial_quantity so offline-created products synced alongside
             // Step-1 vouchers NEVER double-add purchases or double-subtract sales!
@@ -7538,7 +7586,7 @@ const server = http.createServer(async (req, res) => {
                 Number(p.sellingPrice !== undefined ? p.sellingPrice : p.selling_price) || 0,
                 p.unit || '',
                 p.note || '',
-                p.trackStock !== undefined ? !!p.trackStock : true,
+                incomingTrackStock,
                 p.barcode || '',
                 incomingQty,
                 initialQty,
@@ -8080,7 +8128,7 @@ const server = http.createServer(async (req, res) => {
               sellingPrice: Number(p.sellingPrice !== undefined ? p.sellingPrice : p.selling_price) || 0,
               unit: p.unit || '',
               note: p.note || '',
-              trackStock: p.trackStock !== undefined ? !!p.trackStock : true,
+              trackStock: parseTrackStockFlag(p.trackStock !== undefined ? p.trackStock : p.track_stock, true),
               barcode: p.barcode || '',
               targetQty,
               alertQuantity: Math.trunc(Number(p.alertQuantity !== undefined ? p.alertQuantity : p.alert_quantity) || 0),
