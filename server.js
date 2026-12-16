@@ -97,6 +97,44 @@ try {
 }
 const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+const PULL_CACHE_TTL_MS = 4000;
+const pullInFlightMap = new Map();
+const pullResponseCache = new Map();
+const pullInvalidationEpoch = new Map();
+
+function getPullEpoch(userPhone) {
+  return pullInvalidationEpoch.get(String(userPhone || '')) || 0;
+}
+
+function invalidatePullCache(userPhone) {
+  const keyPhone = String(userPhone || '').trim();
+  if (!keyPhone) return;
+  pullInvalidationEpoch.set(keyPhone, getPullEpoch(keyPhone) + 1);
+  const prefix = `${keyPhone}::`;
+  for (const k of pullResponseCache.keys()) {
+    if (k.startsWith(prefix)) {
+      pullResponseCache.delete(k);
+    }
+  }
+}
+
+function parseLastSyncTimeMs(raw) {
+  if (raw === null || raw === undefined || raw === false) return 0;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
+  }
+  const str = String(raw).trim();
+  if (!str || str === '0' || str.toLowerCase() === 'null' || str.toLowerCase() === 'undefined') {
+    return 0;
+  }
+  const asNum = Number(str);
+  if (Number.isFinite(asNum)) {
+    return asNum > 0 ? Math.trunc(asNum) : 0;
+  }
+  const parsedDate = Date.parse(str);
+  return Number.isFinite(parsedDate) && parsedDate > 0 ? Math.trunc(parsedDate) : 0;
+}
+
 function resolveApkFile() {
   const candidates = [
     path.join(APK_DOWNLOAD_DIR, 'UN-Mobile-POS.apk'),
@@ -455,13 +493,16 @@ async function initDatabase() {
         expire_alert_days INTEGER NOT NULL DEFAULT 30,
         unit_prices JSONB NOT NULL DEFAULT '[]'::jsonb,
         updated_at BIGINT NOT NULL DEFAULT 0,
+        is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
         PRIMARY KEY (user_phone, product_key)
       );
     `);
     await client.query(`ALTER TABLE cloud_products ADD COLUMN IF NOT EXISTS unit_prices JSONB NOT NULL DEFAULT '[]'::jsonb;`);
     await client.query(`ALTER TABLE cloud_products ADD COLUMN IF NOT EXISTS expire_date BIGINT NOT NULL DEFAULT 0;`);
     await client.query(`ALTER TABLE cloud_products ADD COLUMN IF NOT EXISTS expire_alert_days INTEGER NOT NULL DEFAULT 30;`);
+    await client.query(`ALTER TABLE cloud_products ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE;`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_products_user_pid ON cloud_products (user_phone, product_id);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_products_user_updated ON cloud_products (user_phone, updated_at);`);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cloud_vouchers (
@@ -481,10 +522,15 @@ async function initDatabase() {
         discount DOUBLE PRECISION NOT NULL DEFAULT 0,
         fee DOUBLE PRECISION NOT NULL DEFAULT 0,
         note TEXT NOT NULL DEFAULT '',
+        updated_at BIGINT NOT NULL DEFAULT 0,
+        is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
         PRIMARY KEY (user_phone, receipt_no)
       );
     `);
+    await client.query(`ALTER TABLE cloud_vouchers ADD COLUMN IF NOT EXISTS updated_at BIGINT NOT NULL DEFAULT 0;`);
+    await client.query(`ALTER TABLE cloud_vouchers ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE;`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_vouchers_ts ON cloud_vouchers (user_phone, timestamp DESC);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_vouchers_user_updated ON cloud_vouchers (user_phone, updated_at);`);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cloud_voucher_items (
@@ -575,11 +621,16 @@ async function initDatabase() {
         note TEXT NOT NULL DEFAULT '',
         timestamp BIGINT NOT NULL,
         date_string TEXT NOT NULL DEFAULT '',
-        time_string TEXT NOT NULL DEFAULT ''
+        time_string TEXT NOT NULL DEFAULT '',
+        updated_at BIGINT NOT NULL DEFAULT 0,
+        is_deleted BOOLEAN NOT NULL DEFAULT FALSE
       );
     `);
+    await client.query(`ALTER TABLE cloud_expenses ADD COLUMN IF NOT EXISTS updated_at BIGINT NOT NULL DEFAULT 0;`);
+    await client.query(`ALTER TABLE cloud_expenses ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE;`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_expenses_user ON cloud_expenses (user_phone);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_expenses_user_ts ON cloud_expenses (user_phone, timestamp DESC);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_expenses_user_updated ON cloud_expenses (user_phone, updated_at);`);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cloud_stock_adjustments (
@@ -594,12 +645,23 @@ async function initDatabase() {
         before_quantity INTEGER NOT NULL DEFAULT 0,
         after_quantity INTEGER NOT NULL DEFAULT 0,
         timestamp BIGINT NOT NULL,
-        adjusted_by TEXT NOT NULL DEFAULT ''
+        adjusted_by TEXT NOT NULL DEFAULT '',
+        updated_at BIGINT NOT NULL DEFAULT 0,
+        is_deleted BOOLEAN NOT NULL DEFAULT FALSE
       );
     `);
     await client.query(`ALTER TABLE cloud_stock_adjustments ADD COLUMN IF NOT EXISTS product_key TEXT NOT NULL DEFAULT '';`);
+    await client.query(`ALTER TABLE cloud_stock_adjustments ADD COLUMN IF NOT EXISTS updated_at BIGINT NOT NULL DEFAULT 0;`);
+    await client.query(`ALTER TABLE cloud_stock_adjustments ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE;`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_stock_adj_user ON cloud_stock_adjustments (user_phone);`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_stock_adj_user_ts ON cloud_stock_adjustments (user_phone, timestamp DESC);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_cloud_stock_adj_user_updated ON cloud_stock_adjustments (user_phone, updated_at);`);
+
+    const backfillNow = Date.now();
+    await client.query(`UPDATE cloud_products SET updated_at = $1 WHERE updated_at = 0`, [backfillNow]);
+    await client.query(`UPDATE cloud_vouchers SET updated_at = $1 WHERE updated_at = 0`, [backfillNow]);
+    await client.query(`UPDATE cloud_expenses SET updated_at = $1 WHERE updated_at = 0`, [backfillNow]);
+    await client.query(`UPDATE cloud_stock_adjustments SET updated_at = $1 WHERE updated_at = 0`, [backfillNow]);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cloud_deleted_entities (
@@ -709,7 +771,7 @@ async function findCloudProductByIdentity(dbClient, userPhone, { productKey = ''
 
   if (cleanKey) {
     const { rows } = await dbClient.query(
-      `SELECT * FROM cloud_products WHERE user_phone = $1 AND product_key = $2 LIMIT 1`,
+      `SELECT * FROM cloud_products WHERE user_phone = $1 AND product_key = $2 AND COALESCE(is_deleted, FALSE) = FALSE LIMIT 1`,
       [userPhone, cleanKey]
     );
     if (rows[0]) return rows[0];
@@ -717,7 +779,7 @@ async function findCloudProductByIdentity(dbClient, userPhone, { productKey = ''
   if (cleanName) {
     const { rows } = await dbClient.query(
       `SELECT * FROM cloud_products
-       WHERE user_phone = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2))
+       WHERE user_phone = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2)) AND COALESCE(is_deleted, FALSE) = FALSE
        ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC
        LIMIT 1`,
       [userPhone, cleanName]
@@ -727,7 +789,7 @@ async function findCloudProductByIdentity(dbClient, userPhone, { productKey = ''
   if (cleanPid) {
     const { rows } = await dbClient.query(
       `SELECT * FROM cloud_products
-       WHERE user_phone = $1 AND product_id = $2
+       WHERE user_phone = $1 AND product_id = $2 AND COALESCE(is_deleted, FALSE) = FALSE
        ORDER BY updated_at DESC
        LIMIT 1`,
       [userPhone, cleanPid]
@@ -757,7 +819,7 @@ async function deduplicateUserCloudProducts(dbClient, userPhone) {
   const { rows } = await dbClient.query(
     `SELECT product_key, product_id, name, group_name, purchase_price, selling_price, unit, barcode, image_uri, updated_at
      FROM cloud_products
-     WHERE user_phone = $1
+     WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE
      ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC, (product_id IS NOT NULL) DESC, product_key ASC`,
     [userPhone]
   );
@@ -802,8 +864,10 @@ async function deduplicateUserCloudProducts(dbClient, userPhone) {
   const allToDelete = [...blankKeys, ...duplicatePairs.map(p => p.dupKey)];
   if (allToDelete.length > 0) {
     await dbClient.query(
-      `DELETE FROM cloud_products WHERE user_phone = $1 AND product_key = ANY($2::text[])`,
-      [userPhone, allToDelete]
+      `UPDATE cloud_products
+       SET is_deleted = TRUE, updated_at = $3
+       WHERE user_phone = $1 AND product_key = ANY($2::text[])`,
+      [userPhone, allToDelete, Date.now()]
     );
     console.log(`[SYNC PG] Deduplicated ${allToDelete.length} duplicate cloud_products row(s) for ${userPhone}`);
   }
@@ -811,7 +875,7 @@ async function deduplicateUserCloudProducts(dbClient, userPhone) {
 
 // Direct PostgreSQL Stock Reconciliation Engine
 // Recomputes exact stock = Baseline Initial Stock + Total Purchases - Total Sales
-async function recalculateUserProductStock(dbClient, userPhone) {
+async function recalculateUserProductStock(dbClient, userPhone, touchedRefs = []) {
   if (!userPhone) return;
 
   await deduplicateUserCloudProducts(dbClient, userPhone);
@@ -819,7 +883,7 @@ async function recalculateUserProductStock(dbClient, userPhone) {
   const { rows: products } = await dbClient.query(
     `SELECT product_key, product_id, name, quantity, initial_quantity, track_stock
      FROM cloud_products
-     WHERE user_phone = $1`,
+     WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`,
     [userPhone]
   );
 
@@ -833,7 +897,7 @@ async function recalculateUserProductStock(dbClient, userPhone) {
      FROM cloud_voucher_items vi
      LEFT JOIN cloud_vouchers v
        ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
-     WHERE vi.user_phone = $1`,
+     WHERE vi.user_phone = $1 AND COALESCE(v.is_deleted, FALSE) = FALSE`,
     [userPhone]
   );
   const deletedRes = await dbClient.query(
@@ -864,6 +928,23 @@ async function recalculateUserProductStock(dbClient, userPhone) {
     }
   }
 
+  function resolveCanonicalProduct(itemKey, itemId, itemName) {
+    const itPkey = String(itemKey || '').trim();
+    const itPid = itemId !== null && itemId !== undefined && Number(itemId) > 0 ? String(itemId) : null;
+    const itPname = itemName ? normalizeProductNameKey(itemName) : null;
+    let canonical = (itPkey && productByKey[itPkey]) || null;
+    if (!canonical && itPname && productsByName[itPname]) {
+      const candidates = productsByName[itPname];
+      canonical = candidates.length === 1
+        ? candidates[0]
+        : ((itPid && candidates.find(c => String(c.product_id) === itPid)) || candidates[0]);
+    }
+    if (!canonical && !itPname && itPid && productById[itPid] && !deletedKeys.has(itPid)) {
+      canonical = productById[itPid];
+    }
+    return canonical;
+  }
+
   const salesQtyMap = {};
   const purchaseQtyMap = {};
 
@@ -871,25 +952,7 @@ async function recalculateUserProductStock(dbClient, userPhone) {
     if (!it.is_completed) continue;
     const factor = Math.max(1, Number(it.conversion_factor) || 1);
     const qty = (Number(it.quantity) || 1) * factor;
-    const itPkey = String(it.product_key || '').trim();
-    const itPid = it.product_id !== null && it.product_id !== undefined && Number(it.product_id) > 0
-      ? String(it.product_id)
-      : null;
-    const itPname = it.product_name ? normalizeProductNameKey(it.product_name) : null;
-
-    // 1. Exact permanent product_key match (immune to renames, ID shifts, or same-name variants)
-    let canonical = (itPkey && productByKey[itPkey]) || null;
-    // 2. Fallback to normalized product_name (disambiguated by product_id if multiple share the same name)
-    if (!canonical && itPname && productsByName[itPname]) {
-      const candidates = productsByName[itPname];
-      canonical = candidates.length === 1
-        ? candidates[0]
-        : ((itPid && candidates.find(c => String(c.product_id) === itPid)) || candidates[0]);
-    }
-    // 3. Last resort fallback when name is missing and item was not deleted
-    if (!canonical && !itPname && itPid && productById[itPid] && !deletedKeys.has(itPid)) {
-      canonical = productById[itPid];
-    }
+    const canonical = resolveCanonicalProduct(it.product_key, it.product_id, it.product_name);
     if (canonical) {
       const canonicalKey = canonical.product_key;
       if (it.is_purchase) {
@@ -902,6 +965,7 @@ async function recalculateUserProductStock(dbClient, userPhone) {
 
   const keysToUpdate = [];
   const qtysToUpdate = [];
+  const updatedKeySet = new Set();
   for (const p of products) {
     if (p.track_stock === false) continue;
     const sold = salesQtyMap[p.product_key] || 0;
@@ -912,16 +976,45 @@ async function recalculateUserProductStock(dbClient, userPhone) {
     if (finalStock !== Number(p.quantity)) {
       keysToUpdate.push(p.product_key);
       qtysToUpdate.push(Math.trunc(finalStock));
+      updatedKeySet.add(p.product_key);
     }
   }
+  const nowTs = Date.now();
   if (keysToUpdate.length > 0) {
     await dbClient.query(
       `UPDATE cloud_products AS cp
-       SET quantity = v.qty
+       SET quantity = v.qty,
+           updated_at = $4
        FROM unnest($2::text[], $3::integer[]) AS v(product_key, qty)
        WHERE cp.user_phone = $1 AND cp.product_key = v.product_key`,
-      [userPhone, keysToUpdate, qtysToUpdate]
+      [userPhone, keysToUpdate, qtysToUpdate, nowTs]
     );
+  }
+
+  if (Array.isArray(touchedRefs) && touchedRefs.length > 0) {
+    const extraKeys = new Set();
+    for (const ref of touchedRefs) {
+      if (!ref) continue;
+      if (typeof ref === 'string') {
+        const c = productByKey[ref.trim()];
+        if (c && !updatedKeySet.has(c.product_key)) extraKeys.add(c.product_key);
+      } else if (typeof ref === 'object') {
+        const c = resolveCanonicalProduct(
+          ref.productKey || ref.product_key || '',
+          ref.productId !== undefined ? ref.productId : ref.product_id,
+          ref.productName || ref.product_name || ref.name || ''
+        );
+        if (c && !updatedKeySet.has(c.product_key)) extraKeys.add(c.product_key);
+      }
+    }
+    if (extraKeys.size > 0) {
+      await dbClient.query(
+        `UPDATE cloud_products
+         SET updated_at = $3
+         WHERE user_phone = $1 AND product_key = ANY($2::text[]) AND COALESCE(is_deleted, FALSE) = FALSE`,
+        [userPhone, Array.from(extraKeys), nowTs]
+      );
+    }
   }
 }
 
@@ -931,7 +1024,7 @@ async function getProductTransactionDeltas(dbClient, userPhone, productId, produ
   const pName = productName ? normalizeProductNameKey(productName) : null;
 
   const productsRes = await dbClient.query(
-    `SELECT product_key, product_id, name FROM cloud_products WHERE user_phone = $1`,
+    `SELECT product_key, product_id, name FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`,
     [userPhone]
   );
   const itemsRes = await dbClient.query(
@@ -942,7 +1035,7 @@ async function getProductTransactionDeltas(dbClient, userPhone, productId, produ
      FROM cloud_voucher_items vi
      LEFT JOIN cloud_vouchers v
        ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
-     WHERE vi.user_phone = $1`,
+     WHERE vi.user_phone = $1 AND COALESCE(v.is_deleted, FALSE) = FALSE`,
     [userPhone]
   );
   const deletedRes = await dbClient.query(
@@ -1738,6 +1831,7 @@ async function deleteUnusedProductImageFile(dbClient, rawUriOrId, userPhone = ''
       ? await dbClient.query(
           `SELECT COUNT(*)::int AS cnt FROM cloud_products
            WHERE user_phone = $1
+             AND COALESCE(is_deleted, FALSE) = FALSE
              AND (image_uri = $2 OR image_uri LIKE $3)
              AND NOT (
                ($6 <> '' AND product_key = $6)
@@ -1747,7 +1841,7 @@ async function deleteUnusedProductImageFile(dbClient, rawUriOrId, userPhone = ''
           [userPhone, normalized, `%/${fileId}`, cleanExId, cleanExName, cleanExKey]
         )
       : await dbClient.query(
-          `SELECT COUNT(*)::int AS cnt FROM cloud_products WHERE image_uri = $1 OR image_uri LIKE $2`,
+          `SELECT COUNT(*)::int AS cnt FROM cloud_products WHERE COALESCE(is_deleted, FALSE) = FALSE AND (image_uri = $1 OR image_uri LIKE $2)`,
           [normalized, `%/${fileId}`]
         );
     if ((rows[0]?.cnt || 0) > 0) return false;
@@ -1833,7 +1927,9 @@ function mapProductRow(r) {
     expireAlertDays: r.expire_alert_days !== undefined && r.expire_alert_days !== null ? (Number(r.expire_alert_days) || 0) : 30,
     expire_alert_days: r.expire_alert_days !== undefined && r.expire_alert_days !== null ? (Number(r.expire_alert_days) || 0) : 30,
     unitPrices,
-    unit_prices: unitPrices
+    unit_prices: unitPrices,
+    updatedAt: Number(r.updated_at) || 0,
+    isDeleted: Boolean(r.is_deleted)
   };
 }
 
@@ -1864,7 +1960,9 @@ function mapVoucherRow(r) {
     balance_amount: Number(r.balance_amount) || 0,
     discount: Number(r.discount) || 0,
     fee: Number(r.fee) || 0,
-    note: r.note || ''
+    note: r.note || '',
+    updatedAt: Number(r.updated_at) || 0,
+    isDeleted: Boolean(r.is_deleted)
   };
 }
 
@@ -1935,7 +2033,8 @@ async function upsertVoucherAndItems(client, userPhone, v, items) {
   if (!rNo) return false;
   await acquireVoucherSyncLock(client, userPhone);
 
-  const ts = Math.trunc(Number(v.timestamp) || Date.now());
+  const now = Date.now();
+  const ts = Math.trunc(Number(v.timestamp) || now);
   const cashier = v.cashierName || v.cashier_name || 'Cashier';
   const totalAmount = Number(v.totalAmount !== undefined ? v.totalAmount : v.total_amount) || 0;
   const totalItems = Math.trunc(Number(v.totalItems !== undefined ? v.totalItems : v.total_items) || 0);
@@ -1956,8 +2055,8 @@ async function upsertVoucherAndItems(client, userPhone, v, items) {
     `INSERT INTO cloud_vouchers (
       user_phone, receipt_no, timestamp, cashier_name, total_amount, total_items,
       customer_name, payment_method, is_completed, is_purchase, paid_amount,
-      change_amount, balance_amount, discount, fee, note
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+      change_amount, balance_amount, discount, fee, note, updated_at, is_deleted
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,FALSE)
     ON CONFLICT (user_phone, receipt_no) DO UPDATE SET
       timestamp = EXCLUDED.timestamp,
       cashier_name = EXCLUDED.cashier_name,
@@ -1972,11 +2071,13 @@ async function upsertVoucherAndItems(client, userPhone, v, items) {
       balance_amount = EXCLUDED.balance_amount,
       discount = EXCLUDED.discount,
       fee = EXCLUDED.fee,
-      note = EXCLUDED.note`,
+      note = EXCLUDED.note,
+      updated_at = EXCLUDED.updated_at,
+      is_deleted = FALSE`,
     [
       userPhone, rNo, ts, cashier, totalAmount, totalItems,
       customerName, paymentMethod, isCompleted, isPurchase, paidAmount,
-      changeAmount, balanceAmount, discount, fee, note
+      changeAmount, balanceAmount, discount, fee, note, now
     ]
   );
 
@@ -2016,23 +2117,24 @@ async function upsertVouchersBatch(dbClient, rows) {
   const uniqueRows = Array.from(dedupedMap.values());
   if (uniqueRows.length === 0) return;
 
+  const now = Date.now();
   await dbClient.query(
     `INSERT INTO cloud_vouchers (
       user_phone, receipt_no, timestamp, cashier_name, total_amount, total_items,
       customer_name, payment_method, is_completed, is_purchase, paid_amount,
-      change_amount, balance_amount, discount, fee, note
+      change_amount, balance_amount, discount, fee, note, updated_at, is_deleted
     )
     SELECT t.user_phone, t.receipt_no, t.timestamp, t.cashier_name, t.total_amount, t.total_items,
            t.customer_name, t.payment_method, t.is_completed, t.is_purchase, t.paid_amount,
-           t.change_amount, t.balance_amount, t.discount, t.fee, t.note
+           t.change_amount, t.balance_amount, t.discount, t.fee, t.note, t.updated_at, FALSE
     FROM unnest(
       $1::text[], $2::text[], $3::bigint[], $4::text[], $5::double precision[], $6::integer[],
       $7::text[], $8::text[], $9::boolean[], $10::boolean[], $11::double precision[],
-      $12::double precision[], $13::double precision[], $14::double precision[], $15::double precision[], $16::text[]
+      $12::double precision[], $13::double precision[], $14::double precision[], $15::double precision[], $16::text[], $17::bigint[]
     ) AS t(
       user_phone, receipt_no, timestamp, cashier_name, total_amount, total_items,
       customer_name, payment_method, is_completed, is_purchase, paid_amount,
-      change_amount, balance_amount, discount, fee, note
+      change_amount, balance_amount, discount, fee, note, updated_at
     )
     ON CONFLICT (user_phone, receipt_no) DO UPDATE SET
       timestamp = EXCLUDED.timestamp,
@@ -2048,11 +2150,13 @@ async function upsertVouchersBatch(dbClient, rows) {
       balance_amount = EXCLUDED.balance_amount,
       discount = EXCLUDED.discount,
       fee = EXCLUDED.fee,
-      note = EXCLUDED.note`,
+      note = EXCLUDED.note,
+      updated_at = EXCLUDED.updated_at,
+      is_deleted = FALSE`,
     [
       uniqueRows.map(r => String(r.userPhone)),
       uniqueRows.map(r => String(r.receiptNo)),
-      uniqueRows.map(r => Math.trunc(Number(r.timestamp) || Date.now())),
+      uniqueRows.map(r => Math.trunc(Number(r.timestamp) || now)),
       uniqueRows.map(r => String(r.cashierName || '')),
       uniqueRows.map(r => Number(r.totalAmount) || 0),
       uniqueRows.map(r => Math.trunc(Number(r.totalItems) || 0)),
@@ -2065,7 +2169,8 @@ async function upsertVouchersBatch(dbClient, rows) {
       uniqueRows.map(r => Number(r.balanceAmount) || 0),
       uniqueRows.map(r => Number(r.discount) || 0),
       uniqueRows.map(r => Number(r.fee) || 0),
-      uniqueRows.map(r => String(r.note || ''))
+      uniqueRows.map(r => String(r.note || '')),
+      uniqueRows.map(r => Math.trunc(Number(r.updatedAt) || now))
     ]
   );
 }
@@ -3402,13 +3507,13 @@ const server = http.createServer(async (req, res) => {
          FROM users u
          LEFT JOIN (SELECT admin_phone, COUNT(*)::int AS cnt FROM users WHERE role = 'CASHIER' GROUP BY admin_phone) cc
            ON cc.admin_phone = u.phone_no
-         LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products GROUP BY user_phone) pc
+         LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products WHERE COALESCE(is_deleted, FALSE) = FALSE GROUP BY user_phone) pc
            ON pc.user_phone = u.phone_no
          LEFT JOIN (
            SELECT user_phone,
                   COUNT(*) FILTER (WHERE is_purchase = FALSE)::int AS cnt,
                   COALESCE(SUM(total_amount) FILTER (WHERE is_purchase = FALSE), 0) AS sales_total
-           FROM cloud_vouchers GROUP BY user_phone
+           FROM cloud_vouchers WHERE COALESCE(is_deleted, FALSE) = FALSE GROUP BY user_phone
          ) vc ON vc.user_phone = u.phone_no
          WHERE u.role = 'MANAGER' AND u.admin_phone = $1
          ORDER BY u.created_at ASC`,
@@ -3590,14 +3695,23 @@ const server = http.createServer(async (req, res) => {
         targetStockAdjRes,
         allCashiersRes
       ] = await Promise.all([
-        pool.query(`SELECT * FROM cloud_products WHERE user_phone = ANY($1::text[]) ORDER BY user_phone ASC, name ASC`, [allManagerPhones]),
-        pool.query(`SELECT * FROM cloud_vouchers WHERE user_phone = ANY($1::text[]) ORDER BY timestamp DESC`, [allManagerPhones]),
-        pool.query(`SELECT * FROM cloud_voucher_items WHERE user_phone = ANY($1::text[]) ORDER BY id ASC`, [targetPhones]),
-        pool.query(`SELECT * FROM cloud_expenses WHERE user_phone = ANY($1::text[]) ORDER BY timestamp DESC`, [allManagerPhones]),
+        pool.query(`SELECT * FROM cloud_products WHERE user_phone = ANY($1::text[]) AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY user_phone ASC, name ASC`, [allManagerPhones]),
+        pool.query(`SELECT * FROM cloud_vouchers WHERE user_phone = ANY($1::text[]) AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC`, [allManagerPhones]),
+        pool.query(
+          `SELECT vi.*
+           FROM cloud_voucher_items vi
+           INNER JOIN cloud_vouchers v
+             ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
+           WHERE vi.user_phone = ANY($1::text[])
+             AND COALESCE(v.is_deleted, FALSE) = FALSE
+           ORDER BY vi.id ASC`,
+          [targetPhones]
+        ),
+        pool.query(`SELECT * FROM cloud_expenses WHERE user_phone = ANY($1::text[]) AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC`, [allManagerPhones]),
         pool.query(`SELECT * FROM cloud_customers WHERE user_phone = ANY($1::text[]) ORDER BY name ASC`, [targetPhones]),
         pool.query(`SELECT * FROM cloud_suppliers WHERE user_phone = ANY($1::text[]) ORDER BY name ASC`, [targetPhones]),
         pool.query(`SELECT user_phone, method, amount, date FROM cloud_payments WHERE user_phone = ANY($1::text[]) ORDER BY method ASC`, [targetPhones]),
-        pool.query(`SELECT * FROM cloud_stock_adjustments WHERE user_phone = ANY($1::text[]) ORDER BY timestamp DESC LIMIT 500`, [targetPhones]),
+        pool.query(`SELECT * FROM cloud_stock_adjustments WHERE user_phone = ANY($1::text[]) AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC LIMIT 500`, [targetPhones]),
         pool.query(`SELECT phone_no, username, business_name, status, join_code, admin_phone FROM users WHERE role = 'CASHIER' AND admin_phone = ANY($1::text[]) ORDER BY created_at ASC`, [allManagerPhones])
       ]);
 
@@ -4507,9 +4621,9 @@ const server = http.createServer(async (req, res) => {
                  COALESCE(cc.cnt, 0) AS cashiers_count,
                  COALESCE(mc.cnt, 0) AS managers_count
           FROM users u
-          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_vouchers GROUP BY user_phone) vc
+          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_vouchers WHERE COALESCE(is_deleted, FALSE) = FALSE GROUP BY user_phone) vc
             ON vc.user_phone = u.phone_no
-          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products GROUP BY user_phone) pc
+          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products WHERE COALESCE(is_deleted, FALSE) = FALSE GROUP BY user_phone) pc
             ON pc.user_phone = u.phone_no
           LEFT JOIN (SELECT admin_phone, COUNT(*)::int AS cnt FROM users WHERE role = 'CASHIER' AND admin_phone <> '' GROUP BY admin_phone) cc
             ON cc.admin_phone = u.phone_no
@@ -4653,8 +4767,8 @@ const server = http.createServer(async (req, res) => {
       const now = Date.now();
       const [usersRes, vouchersRes, productsRes] = await Promise.all([
         pool.query(`SELECT role, status, expires_at FROM users`),
-        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_vouchers`),
-        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_products`)
+        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_vouchers WHERE COALESCE(is_deleted, FALSE) = FALSE`),
+        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_products WHERE COALESCE(is_deleted, FALSE) = FALSE`)
       ]);
 
       let activeCount = 0;
@@ -5304,34 +5418,34 @@ const server = http.createServer(async (req, res) => {
                  COALESCE(vc.sales_total, 0) AS sales_total
           FROM users u
           LEFT JOIN (SELECT admin_phone, COUNT(*)::int AS cnt FROM users WHERE role = 'CASHIER' GROUP BY admin_phone) cc ON cc.admin_phone = u.phone_no
-          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products GROUP BY user_phone) pc ON pc.user_phone = u.phone_no
-          LEFT JOIN (SELECT user_phone, COUNT(*) FILTER (WHERE is_purchase = FALSE)::int AS cnt, COALESCE(SUM(total_amount) FILTER (WHERE is_purchase = FALSE), 0) AS sales_total FROM cloud_vouchers GROUP BY user_phone) vc ON vc.user_phone = u.phone_no
+          LEFT JOIN (SELECT user_phone, COUNT(*)::int AS cnt FROM cloud_products WHERE COALESCE(is_deleted, FALSE) = FALSE GROUP BY user_phone) pc ON pc.user_phone = u.phone_no
+          LEFT JOIN (SELECT user_phone, COUNT(*) FILTER (WHERE is_purchase = FALSE)::int AS cnt, COALESCE(SUM(total_amount) FILTER (WHERE is_purchase = FALSE), 0) AS sales_total FROM cloud_vouchers WHERE COALESCE(is_deleted, FALSE) = FALSE GROUP BY user_phone) vc ON vc.user_phone = u.phone_no
           WHERE u.role = 'MANAGER' AND u.admin_phone = $1
           ORDER BY u.created_at DESC
         `, [phoneNo]),
-        pool.query(`SELECT * FROM cloud_products WHERE user_phone = $1 ORDER BY name ASC`, [phoneNo]),
-        pool.query(`SELECT * FROM cloud_vouchers WHERE user_phone = $1 ORDER BY timestamp DESC LIMIT 500`, [phoneNo]),
+        pool.query(`SELECT * FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY name ASC`, [phoneNo]),
+        pool.query(`SELECT * FROM cloud_vouchers WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC LIMIT 500`, [phoneNo]),
         pool.query(
           `SELECT
              COUNT(*) FILTER (WHERE is_purchase = FALSE)::int AS sales_count,
              COALESCE(SUM(total_amount) FILTER (WHERE is_purchase = FALSE), 0) AS sales_total,
              COUNT(*) FILTER (WHERE is_purchase = TRUE)::int AS purchases_count,
              COALESCE(SUM(total_amount) FILTER (WHERE is_purchase = TRUE), 0) AS purchases_total
-           FROM cloud_vouchers WHERE user_phone = $1`,
+           FROM cloud_vouchers WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`,
           [phoneNo]
         ),
         pool.query(`SELECT * FROM cloud_customers WHERE user_phone = $1 ORDER BY name ASC`, [phoneNo]),
         pool.query(`SELECT * FROM cloud_suppliers WHERE user_phone = $1 ORDER BY name ASC`, [phoneNo]),
-        pool.query(`SELECT * FROM cloud_expenses WHERE user_phone = $1 ORDER BY timestamp DESC LIMIT 500`, [phoneNo]),
+        pool.query(`SELECT * FROM cloud_expenses WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC LIMIT 500`, [phoneNo]),
         pool.query(
           `SELECT COUNT(*)::int AS expenses_count, COALESCE(SUM(amount), 0) AS expenses_total
-           FROM cloud_expenses WHERE user_phone = $1`,
+           FROM cloud_expenses WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`,
           [phoneNo]
         ),
         pool.query(`SELECT method, amount, date FROM cloud_payments WHERE user_phone = $1 ORDER BY method ASC`, [phoneNo]),
         pool.query(`SELECT name FROM cloud_product_groups WHERE user_phone = $1 ORDER BY name ASC`, [phoneNo]),
         pool.query(`SELECT name FROM cloud_product_units WHERE user_phone = $1 ORDER BY name ASC`, [phoneNo]),
-        pool.query(`SELECT * FROM cloud_stock_adjustments WHERE user_phone = $1 ORDER BY timestamp DESC LIMIT 300`, [phoneNo])
+        pool.query(`SELECT * FROM cloud_stock_adjustments WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC LIMIT 300`, [phoneNo])
       ]);
 
       const mapAccount = (u) => {
@@ -6306,6 +6420,7 @@ const server = http.createServer(async (req, res) => {
         await insertCloudDataRows(client, backup.cloudData, targetPhone);
         await recalculateUserProductStock(client, targetPhone);
       });
+      invalidatePullCache(targetPhone);
 
       const stats = {
         productsCount: (backup.cloudData.cloud_products || []).length,
@@ -6628,7 +6743,7 @@ const server = http.createServer(async (req, res) => {
             `SELECT v.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_vouchers v
              LEFT JOIN users u ON u.phone_no = v.user_phone
-             WHERE v.user_phone = $1
+             WHERE v.user_phone = $1 AND COALESCE(v.is_deleted, FALSE) = FALSE
              ORDER BY v.timestamp DESC
              LIMIT 200`,
             [userPhone]
@@ -6637,6 +6752,7 @@ const server = http.createServer(async (req, res) => {
             `SELECT v.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_vouchers v
              LEFT JOIN users u ON u.phone_no = v.user_phone
+             WHERE COALESCE(v.is_deleted, FALSE) = FALSE
              ORDER BY v.timestamp DESC
              LIMIT 200`
           );
@@ -6676,7 +6792,7 @@ const server = http.createServer(async (req, res) => {
             `SELECT p.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_products p
              LEFT JOIN users u ON u.phone_no = p.user_phone
-             WHERE p.user_phone = $1
+             WHERE p.user_phone = $1 AND COALESCE(p.is_deleted, FALSE) = FALSE
              ORDER BY p.name ASC`,
             [userPhone]
           )
@@ -6684,6 +6800,7 @@ const server = http.createServer(async (req, res) => {
             `SELECT p.*, COALESCE(u.business_name, '') AS owner_shop, COALESCE(u.role, '') AS owner_role, (u.phone_no IS NOT NULL) AS owner_exists
              FROM cloud_products p
              LEFT JOIN users u ON u.phone_no = p.user_phone
+             WHERE COALESCE(p.is_deleted, FALSE) = FALSE
              ORDER BY p.name ASC`
           );
 
@@ -6759,6 +6876,7 @@ const server = http.createServer(async (req, res) => {
       if (!updatedRow) {
         return sendJson(res, 404, { success: false, message: 'ကုန်ပစ္စည်း ရှာမတွေ့ပါ (Product not found)' });
       }
+      invalidatePullCache(targetPhone);
 
       return sendJson(res, 200, {
         success: true,
@@ -6838,6 +6956,7 @@ const server = http.createServer(async (req, res) => {
       if (!updatedRow) {
         return sendJson(res, 404, { success: false, message: 'ကုန်ပစ္စည်း ရှာမတွေ့ပါ (Product not found)' });
       }
+      invalidatePullCache(targetPhone);
 
       return sendJson(res, 200, {
         success: true,
@@ -6899,16 +7018,25 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         await acquireVoucherSyncLock(client, userPhone);
+        const rNo = String(voucher.receiptNo || voucher.receipt_no || '').trim();
+        let prevItems = [];
+        if (rNo) {
+          const prevRes = await client.query(
+            `SELECT product_key, product_id, product_name FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = $2`,
+            [userPhone, rNo]
+          );
+          prevItems = prevRes.rows;
+        }
         await upsertVoucherAndItems(client, userPhone, voucher, items || []);
-        const rNo = voucher.receiptNo || voucher.receipt_no;
         if (rNo) {
           await client.query(
             `DELETE FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'voucher' AND entity_key = $2`,
-            [userPhone, String(rNo)]
+            [userPhone, rNo]
           );
         }
-        await recalculateUserProductStock(client, userPhone);
+        await recalculateUserProductStock(client, userPhone, [...prevItems, ...(Array.isArray(items) ? items : [])]);
       });
+      invalidatePullCache(userPhone);
 
       console.log(`[SYNC PG] Single voucher synced for ${userPhone}: ${voucher.receiptNo} (${voucher.totalAmount} Ks)`);
       return sendJson(res, 200, {
@@ -6934,6 +7062,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       let count = 0;
+      let syncedReceiptNos = [];
       await withTransaction(async (client) => {
         await acquireVoucherSyncLock(client, userPhone);
         const now = Date.now();
@@ -6978,12 +7107,18 @@ const server = http.createServer(async (req, res) => {
           await upsertVouchersBatch(client, voucherRows);
         }
         const replaceVoucherIds = Array.from(itemsByVoucherId.keys());
+        let prevItems = [];
+        const batchItemRows = [];
         if (replaceVoucherIds.length > 0) {
+          const prevItemsRes = await client.query(
+            `SELECT product_key, product_id, product_name FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
+            [userPhone, replaceVoucherIds]
+          );
+          prevItems = prevItemsRes.rows;
           await client.query(
             `DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
             [userPhone, replaceVoucherIds]
           );
-          const batchItemRows = [];
           for (const [rNoStr, itemsList] of itemsByVoucherId.entries()) {
             for (const it of itemsList) {
               batchItemRows.push({
@@ -7005,21 +7140,23 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
-        const syncedReceiptNos = Array.from(syncedReceiptSet);
+        syncedReceiptNos = Array.from(syncedReceiptSet);
         if (syncedReceiptNos.length > 0) {
           await client.query(
             `DELETE FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'voucher' AND entity_key = ANY($2::text[])`,
             [userPhone, syncedReceiptNos]
           );
         }
-        await recalculateUserProductStock(client, userPhone);
+        await recalculateUserProductStock(client, userPhone, [...prevItems, ...batchItemRows]);
       });
+      invalidatePullCache(userPhone);
 
       console.log(`[SYNC PG] Batch vouchers synced for ${userPhone}: ${count} vouchers`);
       return sendJson(res, 200, {
         success: true,
         message: `${count} vouchers synced successfully`,
-        syncedCount: count
+        syncedCount: count,
+        syncedReceiptNos
       });
     }
 
@@ -7059,6 +7196,7 @@ const server = http.createServer(async (req, res) => {
         }
         return deleteUnusedProductImageFile(client, rawUri, userPhone, productId, productName, productKey);
       });
+      invalidatePullCache(userPhone);
 
       return sendJson(res, 200, {
         success: true,
@@ -7118,6 +7256,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
       });
+      invalidatePullCache(userPhone);
 
       return sendJson(res, 200, {
         success: true,
@@ -7143,6 +7282,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { success: false, message: 'Missing products' });
       }
 
+      const syncedProductKeys = [];
       await withTransaction(async (client) => {
         await acquireVoucherSyncLock(client, userPhone);
         await deduplicateUserCloudProducts(client, userPhone);
@@ -7183,6 +7323,7 @@ const server = http.createServer(async (req, res) => {
             const oldRes = await client.query(
               `SELECT * FROM cloud_products
                WHERE user_phone = $1
+                 AND COALESCE(is_deleted, FALSE) = FALSE
                  AND LOWER(TRIM(name)) = LOWER(TRIM($2))
                ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC
                LIMIT 1`,
@@ -7198,6 +7339,7 @@ const server = http.createServer(async (req, res) => {
             const byNameRes = await client.query(
               `SELECT * FROM cloud_products
                WHERE user_phone = $1
+                 AND COALESCE(is_deleted, FALSE) = FALSE
                  AND LOWER(TRIM(name)) = LOWER(TRIM($2))
                ORDER BY (CASE WHEN product_key LIKE 'prd_%' THEN 0 ELSE 1 END), updated_at DESC`,
               [userPhone, pName]
@@ -7311,7 +7453,8 @@ const server = http.createServer(async (req, res) => {
                 expire_date = $14,
                 expire_alert_days = $15,
                 unit_prices = $16::jsonb,
-                updated_at = $17
+                updated_at = $17,
+                is_deleted = FALSE
                WHERE user_phone = $18 AND product_key = $19`,
               [
                 pId,
@@ -7336,6 +7479,7 @@ const server = http.createServer(async (req, res) => {
                 targetProductKey
               ]
             );
+            syncedProductKeys.push(targetProductKey);
             if (previousImageUri && previousImageUri !== nextImageUri) {
               await deleteUnusedProductImageFile(client, previousImageUri, userPhone);
             }
@@ -7363,8 +7507,8 @@ const server = http.createServer(async (req, res) => {
               `INSERT INTO cloud_products (
                 user_phone, product_key, product_id, name, group_name, purchase_price,
                 selling_price, unit, note, track_stock, barcode, quantity,
-                initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19)
+                initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at, is_deleted
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,FALSE)
               ON CONFLICT (user_phone, product_key) DO UPDATE SET
                 product_id = EXCLUDED.product_id,
                 name = EXCLUDED.name,
@@ -7382,7 +7526,8 @@ const server = http.createServer(async (req, res) => {
                 expire_date = EXCLUDED.expire_date,
                 expire_alert_days = EXCLUDED.expire_alert_days,
                 unit_prices = EXCLUDED.unit_prices,
-                updated_at = EXCLUDED.updated_at`,
+                updated_at = EXCLUDED.updated_at,
+                is_deleted = FALSE`,
               [
                 userPhone,
                 newKey,
@@ -7405,17 +7550,20 @@ const server = http.createServer(async (req, res) => {
                 now
               ]
             );
+            syncedProductKeys.push(newKey);
           }
         }
 
-        await recalculateUserProductStock(client, userPhone);
+        await recalculateUserProductStock(client, userPhone, syncedProductKeys);
       });
+      invalidatePullCache(userPhone);
 
       console.log(`[SYNC PG] Products synced for ${userPhone}: ${products.length} products`);
       return sendJson(res, 200, {
         success: true,
         message: `${products.length} products synced successfully`,
-        count: products.length
+        count: products.length,
+        syncedProductKeys
       });
     }
 
@@ -7451,6 +7599,7 @@ const server = http.createServer(async (req, res) => {
         if (!isNaN(incomingQty)) {
           await withTransaction(async (client) => {
             await acquireVoucherSyncLock(client, userPhone);
+            const now = Date.now();
             const pId = productId ? Number(productId) : null;
             const pName = productName ? String(productName).trim() : '';
             const target = await findCloudProductByIdentity(client, userPhone, { productKey: pKey, productName: pName, productId: pId });
@@ -7467,9 +7616,9 @@ const server = http.createServer(async (req, res) => {
                 `UPDATE cloud_products
                  SET initial_quantity = $1, quantity = $2, alert_quantity = $3, updated_at = $4
                  WHERE user_phone = $5 AND product_key = $6`,
-                [adjustedBaseline, safeQty, alertQty, Date.now(), userPhone, target.product_key]
+                [adjustedBaseline, safeQty, alertQty, now, userPhone, target.product_key]
               );
-              await recalculateUserProductStock(client, userPhone);
+              await recalculateUserProductStock(client, userPhone, [target.product_key]);
             }
 
             const adjTypeStr = String(adjustmentType || '').trim();
@@ -7481,6 +7630,7 @@ const server = http.createServer(async (req, res) => {
               const existingAdj = await client.query(
                 `SELECT id FROM cloud_stock_adjustments
                  WHERE user_phone = $1 AND timestamp = $2
+                   AND COALESCE(is_deleted, FALSE) = FALSE
                    AND (($3 <> '' AND product_key = $3) OR LOWER(TRIM(product_name)) = LOWER(TRIM($4)))
                    AND adjustment_type = $5 AND quantity = $6
                  LIMIT 1`,
@@ -7490,8 +7640,8 @@ const server = http.createServer(async (req, res) => {
                 await client.query(
                   `INSERT INTO cloud_stock_adjustments (
                     user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-                    description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
-                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+                    description, quantity, before_quantity, after_quantity, timestamp, adjusted_by, updated_at, is_deleted
+                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE)`,
                   [
                     userPhone,
                     resolvedKey,
@@ -7504,12 +7654,14 @@ const server = http.createServer(async (req, res) => {
                     Number(beforeQuantity) || 0,
                     Number(afterQuantity) || 0,
                     adjTs,
-                    String(adjustedBy || '')
+                    String(adjustedBy || ''),
+                    now
                   ]
                 );
               }
             }
           });
+          invalidatePullCache(userPhone);
           console.log(`[SYNC PG] Stock adjusted explicitly on cloud for ${userPhone}: ${pKey || productName || productId} -> ${incomingQty}`);
           return sendJson(res, 200, { success: true, message: 'Stock adjusted on cloud', quantity: incomingQty });
         }
@@ -7517,7 +7669,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, message: 'Stock adjust processed' });
     }
 
-    // 7b. Delete Single Product (POST /api/sync/delete-product)
+    // 7b. Delete Single Product (POST /api/sync/delete-product) - Soft delete
     if (pathname === '/api/sync/delete-product' && method === 'POST') {
       const body = await parseJsonBody(req);
       const auth = await authenticateSyncOrUserRequest(req, res, body?.userPhone);
@@ -7530,12 +7682,14 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         await acquireVoucherSyncLock(client, userPhone);
+        const now = Date.now();
         const cleanPKey = String(productKey || product_key || '').trim();
         const cleanPName = productName ? String(productName).trim() : '';
         const cleanPId = productId ? Number(productId) : null;
         const { rows: oldImgs } = await client.query(
           `SELECT product_key, image_uri FROM cloud_products
            WHERE user_phone = $1
+             AND COALESCE(is_deleted, FALSE) = FALSE
              AND (
                ($2 <> '' AND (product_key = $2 OR (product_key NOT LIKE 'prd_%' AND $4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4)))))
                OR ($2 = '' AND (($4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4))) OR ($4 = '' AND $3::bigint IS NOT NULL AND product_id = $3)))
@@ -7544,13 +7698,15 @@ const server = http.createServer(async (req, res) => {
         );
         const deletedKeys = oldImgs.map(r => r.product_key).filter(Boolean);
         await client.query(
-          `DELETE FROM cloud_products
+          `UPDATE cloud_products
+           SET is_deleted = TRUE, image_uri = '', updated_at = $5
            WHERE user_phone = $1
+             AND COALESCE(is_deleted, FALSE) = FALSE
              AND (
                ($2 <> '' AND (product_key = $2 OR (product_key NOT LIKE 'prd_%' AND $4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4)))))
                OR ($2 = '' AND (($4 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($4))) OR ($4 = '' AND $3::bigint IS NOT NULL AND product_id = $3)))
              )`,
-          [userPhone, cleanPKey, cleanPId, cleanPName]
+          [userPhone, cleanPKey, cleanPId, cleanPName, now]
         );
         for (const row of oldImgs) {
           if (row.image_uri) {
@@ -7560,12 +7716,11 @@ const server = http.createServer(async (req, res) => {
         let sameNameRemaining = false;
         if (cleanPName) {
           const remRes = await client.query(
-            `SELECT 1 FROM cloud_products WHERE user_phone = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2)) LIMIT 1`,
+            `SELECT 1 FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE AND LOWER(TRIM(name)) = LOWER(TRIM($2)) LIMIT 1`,
             [userPhone, cleanPName]
           );
           sameNameRemaining = remRes.rows.length > 0;
         }
-        const now = Date.now();
         const tombstones = new Set();
         if (cleanPKey) tombstones.add(cleanPKey);
         deletedKeys.forEach(k => tombstones.add(k));
@@ -7581,11 +7736,12 @@ const server = http.createServer(async (req, res) => {
           );
         }
       });
-      console.log(`[SYNC PG] Deleted product on cloud: key=${productKey || product_key}, id=${productId}, name=${productName} for ${userPhone}`);
+      invalidatePullCache(userPhone);
+      console.log(`[SYNC PG] Soft-deleted product on cloud: key=${productKey || product_key}, id=${productId}, name=${productName} for ${userPhone}`);
       return sendJson(res, 200, { success: true, message: 'Product deleted from cloud' });
     }
 
-    // 7c. Batch Delete Products (POST /api/sync/delete-products)
+    // 7c. Batch Delete Products (POST /api/sync/delete-products) - Soft delete
     if (pathname === '/api/sync/delete-products' && method === 'POST') {
       const body = await parseJsonBody(req);
       const auth = await authenticateSyncOrUserRequest(req, res, body?.userPhone);
@@ -7604,40 +7760,46 @@ const server = http.createServer(async (req, res) => {
 
       await withTransaction(async (client) => {
         await acquireVoucherSyncLock(client, userPhone);
+        const now = Date.now();
         let deletedImgs = [];
         if (keys.length > 0) {
           const resRows = await client.query(
-            `SELECT image_uri FROM cloud_products
-             WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR (product_key NOT LIKE 'prd_%' AND LOWER(TRIM(name)) = ANY($3::text[])))`,
+            `SELECT product_key, image_uri FROM cloud_products
+             WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE
+               AND (product_key = ANY($2::text[]) OR (product_key NOT LIKE 'prd_%' AND LOWER(TRIM(name)) = ANY($3::text[])))`,
             [userPhone, keys, normNames]
           );
           deletedImgs = resRows.rows;
           await client.query(
-            `DELETE FROM cloud_products
-             WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR (product_key NOT LIKE 'prd_%' AND LOWER(TRIM(name)) = ANY($3::text[])))`,
-            [userPhone, keys, normNames]
+            `UPDATE cloud_products
+             SET is_deleted = TRUE, image_uri = '', updated_at = $4
+             WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE
+               AND (product_key = ANY($2::text[]) OR (product_key NOT LIKE 'prd_%' AND LOWER(TRIM(name)) = ANY($3::text[])))`,
+            [userPhone, keys, normNames, now]
           );
         } else if (normNames.length > 0) {
           const resRows = await client.query(
-            `SELECT image_uri FROM cloud_products WHERE user_phone = $1 AND LOWER(TRIM(name)) = ANY($2::text[])`,
+            `SELECT product_key, image_uri FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE AND LOWER(TRIM(name)) = ANY($2::text[])`,
             [userPhone, normNames]
           );
           deletedImgs = resRows.rows;
           await client.query(
-            `DELETE FROM cloud_products
-             WHERE user_phone = $1 AND LOWER(TRIM(name)) = ANY($2::text[])`,
-            [userPhone, normNames]
+            `UPDATE cloud_products
+             SET is_deleted = TRUE, image_uri = '', updated_at = $3
+             WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE AND LOWER(TRIM(name)) = ANY($2::text[])`,
+            [userPhone, normNames, now]
           );
         } else if (ids.length > 0) {
           const resRows = await client.query(
-            `SELECT image_uri FROM cloud_products WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR product_id = ANY($3::bigint[]))`,
+            `SELECT product_key, image_uri FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE AND (product_key = ANY($2::text[]) OR product_id = ANY($3::bigint[]))`,
             [userPhone, idStrs, ids]
           );
           deletedImgs = resRows.rows;
           await client.query(
-            `DELETE FROM cloud_products
-             WHERE user_phone = $1 AND (product_key = ANY($2::text[]) OR product_id = ANY($3::bigint[]))`,
-            [userPhone, idStrs, ids]
+            `UPDATE cloud_products
+             SET is_deleted = TRUE, image_uri = '', updated_at = $4
+             WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE AND (product_key = ANY($2::text[]) OR product_id = ANY($3::bigint[]))`,
+            [userPhone, idStrs, ids, now]
           );
         }
         for (const row of deletedImgs) {
@@ -7645,12 +7807,14 @@ const server = http.createServer(async (req, res) => {
             await deleteUnusedProductImageFile(client, row.image_uri, userPhone);
           }
         }
-        const now = Date.now();
         const tombstones = new Set(keys);
+        for (const row of deletedImgs) {
+          if (row.product_key) tombstones.add(row.product_key);
+        }
         if (names.length > 0) {
           if (keys.length > 0) {
             const { rows: remRows } = await client.query(
-              `SELECT LOWER(TRIM(name)) AS n FROM cloud_products WHERE user_phone = $1 AND LOWER(TRIM(name)) = ANY($2::text[])`,
+              `SELECT LOWER(TRIM(name)) AS n FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE AND LOWER(TRIM(name)) = ANY($2::text[])`,
               [userPhone, normNames]
             );
             const stillUsedNames = new Set(remRows.map(r => r.n));
@@ -7674,11 +7838,12 @@ const server = http.createServer(async (req, res) => {
           );
         }
       });
-      console.log(`[SYNC PG] Batch products deleted on cloud for ${userPhone}`);
+      invalidatePullCache(userPhone);
+      console.log(`[SYNC PG] Batch products soft-deleted on cloud for ${userPhone}`);
       return sendJson(res, 200, { success: true, message: 'Products deleted from cloud' });
     }
 
-    // 7d. Delete Single Voucher (POST /api/sync/delete-voucher)
+    // 7d. Delete Single Voucher (POST /api/sync/delete-voucher) - Soft delete + stock recalc
     if (pathname === '/api/sync/delete-voucher' && method === 'POST') {
       const body = await parseJsonBody(req);
       const auth = await authenticateSyncOrUserRequest(req, res, body?.userPhone);
@@ -7692,17 +7857,25 @@ const server = http.createServer(async (req, res) => {
       if (receiptNo) {
         await withTransaction(async (client) => {
           await acquireVoucherSyncLock(client, userPhone);
-          await client.query(`DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = $2`, [userPhone, receiptNo]);
-          await client.query(`DELETE FROM cloud_vouchers WHERE user_phone = $1 AND receipt_no = $2`, [userPhone, receiptNo]);
+          const { rows: affectedItems } = await client.query(
+            `SELECT product_key, product_id, product_name FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = $2`,
+            [userPhone, receiptNo]
+          );
+          const now = Date.now();
+          await client.query(
+            `UPDATE cloud_vouchers SET is_deleted = TRUE, updated_at = $3 WHERE user_phone = $1 AND receipt_no = $2`,
+            [userPhone, receiptNo, now]
+          );
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
              VALUES ($1, 'voucher', $2, $3)
              ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-            [userPhone, String(receiptNo), Date.now()]
+            [userPhone, String(receiptNo), now]
           );
-          await recalculateUserProductStock(client, userPhone);
+          await recalculateUserProductStock(client, userPhone, affectedItems);
         });
-        console.log(`[SYNC PG] Voucher deleted on cloud for ${userPhone}: ${receiptNo}`);
+        invalidatePullCache(userPhone);
+        console.log(`[SYNC PG] Voucher soft-deleted on cloud for ${userPhone}: ${receiptNo}`);
       }
       return sendJson(res, 200, { success: true, message: 'Voucher deleted from cloud' });
     }
@@ -7725,17 +7898,25 @@ const server = http.createServer(async (req, res) => {
         await acquireVoucherSyncLock(client, userPhone);
         const now = Date.now();
 
-        // 0. Remove explicitly deleted vouchers if included by client mirror payload
+        // 0. Soft-delete explicitly deleted vouchers if included by client mirror payload
+        const mirrorAffectedRefs = [];
         if (Array.isArray(deletedVouchers) && deletedVouchers.length > 0) {
           const delReceiptNos = [...new Set(deletedVouchers.map(r => String(r || '').trim()).filter(Boolean))];
           if (delReceiptNos.length > 0) {
-            await client.query(
-              `DELETE FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
+            const { rows: delItemRows } = await client.query(
+              `SELECT product_key, product_id, product_name FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[])`,
               [userPhone, delReceiptNos]
             );
+            mirrorAffectedRefs.push(...delItemRows);
             await client.query(
-              `DELETE FROM cloud_vouchers WHERE user_phone = $1 AND receipt_no = ANY($2::text[])`,
-              [userPhone, delReceiptNos]
+              `UPDATE cloud_vouchers SET is_deleted = TRUE, updated_at = $3 WHERE user_phone = $1 AND receipt_no = ANY($2::text[])`,
+              [userPhone, delReceiptNos, now]
+            );
+            await client.query(
+              `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
+               SELECT $1, 'voucher', k, $3 FROM unnest($2::text[]) AS k
+               ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
+              [userPhone, delReceiptNos, now]
             );
           }
         }
@@ -7852,15 +8033,18 @@ const server = http.createServer(async (req, res) => {
           [userPhone]
         );
 
-        // 3. Mirror products (exact snapshot replacement with back-computed initial_quantity so stocks match 100%)
+        // 3. Mirror products (exact snapshot replacement with back-computed initial_quantity so stocks match 100%, using soft delete for removed rows)
         let previousMirrorImages = [];
         if (Array.isArray(products)) {
           const { rows: oldMirrorImgs } = await client.query(
-            `SELECT DISTINCT image_uri FROM cloud_products WHERE user_phone = $1 AND image_uri <> ''`,
+            `SELECT DISTINCT image_uri FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE AND image_uri <> ''`,
             [userPhone]
           );
           previousMirrorImages = oldMirrorImgs.map(r => r.image_uri).filter(Boolean);
-          await client.query(`DELETE FROM cloud_products WHERE user_phone = $1`, [userPhone]);
+          await client.query(
+            `UPDATE cloud_products SET is_deleted = TRUE, updated_at = $2 WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`,
+            [userPhone, now]
+          );
 
           const mirroredProducts = [];
           const seenKeys = new Set();
@@ -7921,7 +8105,7 @@ const server = http.createServer(async (req, res) => {
              FROM cloud_voucher_items vi
              LEFT JOIN cloud_vouchers v
                ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
-             WHERE vi.user_phone = $1`,
+             WHERE vi.user_phone = $1 AND COALESCE(v.is_deleted, FALSE) = FALSE`,
             [userPhone]
           );
 
@@ -7960,11 +8144,11 @@ const server = http.createServer(async (req, res) => {
               `INSERT INTO cloud_products (
                 user_phone, product_key, product_id, name, group_name, purchase_price,
                 selling_price, unit, note, track_stock, barcode, quantity,
-                initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at
+                initial_quantity, alert_quantity, image_uri, expire_date, expire_alert_days, unit_prices, updated_at, is_deleted
               )
               SELECT t.user_phone, t.product_key, t.product_id, t.name, t.group_name, t.purchase_price,
                      t.selling_price, t.unit, t.note, t.track_stock, t.barcode, t.quantity,
-                     t.initial_quantity, t.alert_quantity, t.image_uri, t.expire_date, t.expire_alert_days, t.unit_prices, t.updated_at
+                     t.initial_quantity, t.alert_quantity, t.image_uri, t.expire_date, t.expire_alert_days, t.unit_prices, t.updated_at, FALSE
               FROM unnest(
                 $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::double precision[],
                 $7::double precision[], $8::text[], $9::text[], $10::boolean[], $11::text[], $12::integer[],
@@ -7991,7 +8175,8 @@ const server = http.createServer(async (req, res) => {
                 expire_date = EXCLUDED.expire_date,
                 expire_alert_days = EXCLUDED.expire_alert_days,
                 unit_prices = EXCLUDED.unit_prices,
-                updated_at = EXCLUDED.updated_at`,
+                updated_at = EXCLUDED.updated_at,
+                is_deleted = FALSE`,
               [
                 mirroredProducts.map(() => userPhone),
                 mirroredProducts.map(mp => mp.productKey),
@@ -8158,7 +8343,10 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (Array.isArray(expenses)) {
-          await client.query(`DELETE FROM cloud_expenses WHERE user_phone = $1`, [userPhone]);
+          await client.query(
+            `UPDATE cloud_expenses SET is_deleted = TRUE, updated_at = $2 WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`,
+            [userPhone, now]
+          );
           const expBatch = expenses.map(e => [
             userPhone,
             String(e.categoryName || e.category_name || ''),
@@ -8168,21 +8356,22 @@ const server = http.createServer(async (req, res) => {
             String(e.note || ''),
             Math.trunc(Number(e.timestamp) || now),
             String(e.dateString || e.date_string || ''),
-            String(e.timeString || e.time_string || '')
+            String(e.timeString || e.time_string || ''),
+            now
           ]);
           if (expBatch.length > 0) {
             await client.query(
               `INSERT INTO cloud_expenses (
                 user_phone, category_name, description, amount, payment_method, note,
-                timestamp, date_string, time_string
+                timestamp, date_string, time_string, updated_at, is_deleted
               )
               SELECT t.user_phone, t.category_name, t.description, t.amount, t.payment_method, t.note,
-                     t.timestamp, t.date_string, t.time_string
+                     t.timestamp, t.date_string, t.time_string, t.updated_at, FALSE
               FROM unnest(
                 $1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[], $6::text[],
-                $7::bigint[], $8::text[], $9::text[]
-              ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string)`,
-              Array.from({ length: 9 }, (_, idx) => expBatch.map(r => r[idx]))
+                $7::bigint[], $8::text[], $9::text[], $10::bigint[]
+              ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string, updated_at)`,
+              Array.from({ length: 10 }, (_, idx) => expBatch.map(r => r[idx]))
             );
           }
         }
@@ -8202,24 +8391,25 @@ const server = http.createServer(async (req, res) => {
             Math.trunc(Number(sa.beforeQuantity) || 0),
             Math.trunc(Number(sa.afterQuantity) || 0),
             Math.trunc(Number(sa.timestamp) || now),
-            String(sa.adjustedBy || '')
+            String(sa.adjustedBy || ''),
+            now
           ]);
           if (adjBatch.length > 0) {
             await client.query(
               `INSERT INTO cloud_stock_adjustments (
                 user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by, updated_at, is_deleted
               )
               SELECT t.user_phone, t.product_key, t.product_id, t.product_name, t.adjustment_type, t.reason_title,
-                     t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by
+                     t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by, t.updated_at, FALSE
               FROM unnest(
                 $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[],
-                $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[]
+                $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[], $13::bigint[]
               ) AS t(
                 user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by, updated_at
               )`,
-              Array.from({ length: 12 }, (_, idx) => adjBatch.map(r => r[idx]))
+              Array.from({ length: 13 }, (_, idx) => adjBatch.map(r => r[idx]))
             );
           }
         }
@@ -8236,8 +8426,9 @@ const server = http.createServer(async (req, res) => {
           `DELETE FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = ANY($2::text[])`,
           [userPhone, mirroredEntityTypes]
         );
-        await recalculateUserProductStock(client, userPhone);
+        await recalculateUserProductStock(client, userPhone, mirrorAffectedRefs);
       });
+      invalidatePullCache(userPhone);
 
       console.log(`[MIRROR PG] 100% exact local mirror saved directly to PostgreSQL for ${userPhone}`);
       return sendJson(res, 200, {
@@ -8327,6 +8518,7 @@ const server = http.createServer(async (req, res) => {
         }
       });
 
+      invalidatePullCache(userPhone);
       console.log(`[SYNC PG] Customers synced for ${userPhone}: ${customers ? customers.length : 0} customers`);
       return sendJson(res, 200, { success: true, message: 'Customers synced successfully' });
     }
@@ -8353,11 +8545,12 @@ const server = http.createServer(async (req, res) => {
         for (const t of [customerName, customerId ? String(customerId) : null].filter(Boolean)) {
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-             VALUES ($1, 'customer', $2, $3) ON CONFLICT DO NOTHING`,
+             VALUES ($1, 'customer', $2, $3) ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
             [userPhone, t, now]
           );
         }
       });
+      invalidatePullCache(userPhone);
       console.log(`[SYNC PG] Deleted customer on cloud: ${customerName} (${customerId}) for ${userPhone}`);
       return sendJson(res, 200, { success: true, message: 'Customer deleted from cloud' });
     }
@@ -8382,7 +8575,7 @@ const server = http.createServer(async (req, res) => {
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
                SELECT $1, 'group', g, $3 FROM unnest($2::text[]) AS g
-               ON CONFLICT DO NOTHING`,
+               ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
               [userPhone, delGroupNames, now]
             );
           }
@@ -8400,6 +8593,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
       });
+      invalidatePullCache(userPhone);
       return sendJson(res, 200, { success: true, message: 'Groups synced successfully' });
     }
 
@@ -8419,10 +8613,11 @@ const server = http.createServer(async (req, res) => {
           await client.query(`DELETE FROM cloud_product_groups WHERE user_phone = $1 AND name = $2`, [userPhone, groupName]);
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-             VALUES ($1, 'group', $2, $3) ON CONFLICT DO NOTHING`,
+             VALUES ($1, 'group', $2, $3) ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
             [userPhone, groupName, Date.now()]
           );
         });
+        invalidatePullCache(userPhone);
         console.log(`[SYNC PG] Deleted group on cloud: ${groupName} for ${userPhone}`);
       }
       return sendJson(res, 200, { success: true, message: 'Group deleted from cloud' });
@@ -8448,7 +8643,7 @@ const server = http.createServer(async (req, res) => {
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
                SELECT $1, 'unit', u, $3 FROM unnest($2::text[]) AS u
-               ON CONFLICT DO NOTHING`,
+               ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
               [userPhone, delUnitNames, now]
             );
           }
@@ -8466,6 +8661,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
       });
+      invalidatePullCache(userPhone);
       return sendJson(res, 200, { success: true, message: 'Units synced successfully' });
     }
 
@@ -8485,10 +8681,11 @@ const server = http.createServer(async (req, res) => {
           await client.query(`DELETE FROM cloud_product_units WHERE user_phone = $1 AND name = $2`, [userPhone, unitName]);
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-             VALUES ($1, 'unit', $2, $3) ON CONFLICT DO NOTHING`,
+             VALUES ($1, 'unit', $2, $3) ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
             [userPhone, unitName, Date.now()]
           );
         });
+        invalidatePullCache(userPhone);
         console.log(`[SYNC PG] Deleted unit on cloud: ${unitName} for ${userPhone}`);
       }
       return sendJson(res, 200, { success: true, message: 'Unit deleted from cloud' });
@@ -8515,7 +8712,7 @@ const server = http.createServer(async (req, res) => {
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
                SELECT $1, 'payment', m, $3 FROM unnest($2::text[]) AS m
-               ON CONFLICT DO NOTHING`,
+               ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
               [userPhone, delMethods, now]
             );
           }
@@ -8544,6 +8741,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
       });
+      invalidatePullCache(userPhone);
       return sendJson(res, 200, { success: true, message: 'Payments synced successfully' });
     }
 
@@ -8563,10 +8761,11 @@ const server = http.createServer(async (req, res) => {
           await client.query(`DELETE FROM cloud_payments WHERE user_phone = $1 AND LOWER(method) = LOWER($2)`, [userPhone, payMethod]);
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-             VALUES ($1, 'payment', $2, $3) ON CONFLICT DO NOTHING`,
+             VALUES ($1, 'payment', $2, $3) ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
             [userPhone, payMethod, Date.now()]
           );
         });
+        invalidatePullCache(userPhone);
         console.log(`[SYNC PG] Deleted payment method on cloud: ${payMethod} for ${userPhone}`);
       }
       return sendJson(res, 200, { success: true, message: 'Payment method deleted from cloud' });
@@ -8646,6 +8845,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
       });
+      invalidatePullCache(userPhone);
       return sendJson(res, 200, { success: true, message: 'Suppliers synced successfully' });
     }
 
@@ -8671,11 +8871,12 @@ const server = http.createServer(async (req, res) => {
         for (const t of [supplierName, supplierId ? String(supplierId) : null].filter(Boolean)) {
           await client.query(
             `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
-             VALUES ($1, 'supplier', $2, $3) ON CONFLICT DO NOTHING`,
+             VALUES ($1, 'supplier', $2, $3) ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
             [userPhone, t, now]
           );
         }
       });
+      invalidatePullCache(userPhone);
       console.log(`[SYNC PG] Deleted supplier on cloud: ${supplierName} (${supplierId}) for ${userPhone}`);
       return sendJson(res, 200, { success: true, message: 'Supplier deleted from cloud' });
     }
@@ -8718,8 +8919,8 @@ const server = http.createServer(async (req, res) => {
           const delTsArr = Array.from(delTsSet);
           if (delTsArr.length > 0) {
             await client.query(
-              `DELETE FROM cloud_expenses WHERE user_phone = $1 AND timestamp = ANY($2::bigint[])`,
-              [userPhone, delTsArr]
+              `UPDATE cloud_expenses SET is_deleted = TRUE, updated_at = $3 WHERE user_phone = $1 AND timestamp = ANY($2::bigint[])`,
+              [userPhone, delTsArr, now]
             );
             await client.query(
               `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
@@ -8767,7 +8968,8 @@ const server = http.createServer(async (req, res) => {
               String(e.note || ''),
               ts,
               String(e.dateString || e.date_string || ''),
-              String(e.timeString || e.time_string || '')
+              String(e.timeString || e.time_string || ''),
+              now
             ]);
           }
           const tsArr = Array.from(tsSet);
@@ -8786,20 +8988,21 @@ const server = http.createServer(async (req, res) => {
             await client.query(
               `INSERT INTO cloud_expenses (
                 user_phone, category_name, description, amount, payment_method, note,
-                timestamp, date_string, time_string
+                timestamp, date_string, time_string, updated_at, is_deleted
               )
               SELECT t.user_phone, t.category_name, t.description, t.amount, t.payment_method, t.note,
-                     t.timestamp, t.date_string, t.time_string
+                     t.timestamp, t.date_string, t.time_string, t.updated_at, FALSE
               FROM unnest(
                 $1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[], $6::text[],
-                $7::bigint[], $8::text[], $9::text[]
-              ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string)`,
-              Array.from({ length: 9 }, (_, idx) => expBatch.map(r => r[idx]))
+                $7::bigint[], $8::text[], $9::text[], $10::bigint[]
+              ) AS t(user_phone, category_name, description, amount, payment_method, note, timestamp, date_string, time_string, updated_at)`,
+              Array.from({ length: 10 }, (_, idx) => expBatch.map(r => r[idx]))
             );
             syncedCount = expBatch.length;
           }
         }
       });
+      invalidatePullCache(userPhone);
       console.log(`[SYNC PG] Synced ${syncedCount} expenses for ${userPhone}`);
       return sendJson(res, 200, { success: true, count: syncedCount, message: 'Expenses synced successfully' });
     }
@@ -8850,7 +9053,7 @@ const server = http.createServer(async (req, res) => {
           const { rows: existingRows } = await client.query(
             `SELECT timestamp, product_key, LOWER(TRIM(product_name)) AS norm_name, adjustment_type, quantity
              FROM cloud_stock_adjustments
-             WHERE user_phone = $1 AND timestamp = ANY($2::bigint[])`,
+             WHERE user_phone = $1 AND timestamp = ANY($2::bigint[]) AND COALESCE(is_deleted, FALSE) = FALSE`,
             [userPhone, Array.from(tsSet)]
           );
           const existingByKey = new Set();
@@ -8863,6 +9066,7 @@ const server = http.createServer(async (req, res) => {
           }
 
           const toInsert = [];
+          const touchedRefs = [];
           for (const c of candidateRows) {
             const sigKey = c.pKey ? `${c.ts}\0${c.pKey}\0${c.adjType}\0${c.qty}` : '';
             const sigName = c.normName ? `${c.ts}\0${c.normName}\0${c.adjType}\0${c.qty}` : '';
@@ -8871,6 +9075,7 @@ const server = http.createServer(async (req, res) => {
             }
             if (sigKey) existingByKey.add(sigKey);
             if (sigName) existingByName.add(sigName);
+            touchedRefs.push({ productKey: c.pKey, productId: c.productId, productName: c.pName });
             toInsert.push([
               userPhone,
               c.pKey,
@@ -8883,35 +9088,38 @@ const server = http.createServer(async (req, res) => {
               c.beforeQuantity,
               c.afterQuantity,
               c.ts,
-              c.adjustedBy
+              c.adjustedBy,
+              now
             ]);
           }
           if (toInsert.length > 0) {
             await client.query(
               `INSERT INTO cloud_stock_adjustments (
                 user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by, updated_at, is_deleted
               )
               SELECT t.user_phone, t.product_key, t.product_id, t.product_name, t.adjustment_type, t.reason_title,
-                     t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by
+                     t.description, t.quantity, t.before_quantity, t.after_quantity, t.timestamp, t.adjusted_by, t.updated_at, FALSE
               FROM unnest(
                 $1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[],
-                $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[]
+                $7::text[], $8::integer[], $9::integer[], $10::integer[], $11::bigint[], $12::text[], $13::bigint[]
               ) AS t(
                 user_phone, product_key, product_id, product_name, adjustment_type, reason_title,
-                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by
+                description, quantity, before_quantity, after_quantity, timestamp, adjusted_by, updated_at
               )`,
-              Array.from({ length: 12 }, (_, idx) => toInsert.map(r => r[idx]))
+              Array.from({ length: 13 }, (_, idx) => toInsert.map(r => r[idx]))
             );
             syncedCount = toInsert.length;
+            await recalculateUserProductStock(client, userPhone, touchedRefs);
           }
         });
+        invalidatePullCache(userPhone);
       }
       console.log(`[SYNC PG] Synced ${syncedCount} stock adjustments for ${userPhone}`);
       return sendJson(res, 200, { success: true, count: syncedCount, message: 'Stock adjustments synced successfully' });
     }
 
-    // 8e-del. Delete Expense (POST /api/sync/delete-expense)
+    // 8e-del. Delete Expense (POST /api/sync/delete-expense) - Soft delete
     if (pathname === '/api/sync/delete-expense' && method === 'POST') {
       const body = await parseJsonBody(req);
       const auth = await authenticateSyncOrUserRequest(req, res, body?.userPhone);
@@ -8925,182 +9133,308 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { success: false, message: 'Expense timestamp required' });
       }
       await withTransaction(async (client) => {
+        const now = Date.now();
         await client.query(
-          `DELETE FROM cloud_expenses WHERE user_phone = $1 AND timestamp = $2`,
-          [userPhone, tsVal]
+          `UPDATE cloud_expenses SET is_deleted = TRUE, updated_at = $3 WHERE user_phone = $1 AND timestamp = $2`,
+          [userPhone, tsVal, now]
         );
         await client.query(
           `INSERT INTO cloud_deleted_entities (user_phone, entity_type, entity_key, deleted_at)
            VALUES ($1, 'expense', $2, $3)
            ON CONFLICT (user_phone, entity_type, entity_key) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`,
-          [userPhone, String(tsVal), Date.now()]
+          [userPhone, String(tsVal), now]
         );
       });
+      invalidatePullCache(userPhone);
       return sendJson(res, 200, { success: true, message: 'Expense deleted from cloud' });
     }
 
-    // 9. Pull All Cloud Data for User (GET or POST /api/sync/pull)
+    // 9. Pull Cloud Data for User (GET or POST /api/sync/pull)
+    // Supports incremental delta sync via lastSyncTime + in-flight coalescing + 4s response cache
     if (pathname === '/api/sync/pull' && (method === 'POST' || method === 'GET')) {
       let rawUserPhone = parsedUrl.query.phoneNo || parsedUrl.query.userPhone;
+      let rawLastSyncTime = parsedUrl.query.lastSyncTime;
       if (method === 'POST') {
         const body = await parseJsonBody(req);
         if (body.userPhone) rawUserPhone = body.userPhone;
+        if (body.lastSyncTime !== undefined) rawLastSyncTime = body.lastSyncTime;
       }
       const auth = await authenticateSyncOrUserRequest(req, res, rawUserPhone);
       if (!auth) return;
       const userPhone = auth.tenantPhone;
 
-      await withTransaction(async (client) => {
-        await acquireVoucherSyncLock(client, userPhone);
-        await recalculateUserProductStock(client, userPhone);
-      });
-
-      const [
-        vouchersRes,
-        itemsRes,
-        productsRes,
-        customersRes,
-        groupsRes,
-        unitsRes,
-        paymentsRes,
-        suppliersRes,
-        expCatsRes,
-        expensesRes,
-        stockAdjRes,
-        deletedRes
-      ] = await Promise.all([
-        pool.query(`SELECT * FROM cloud_vouchers WHERE user_phone = $1 ORDER BY timestamp DESC`, [userPhone]),
-        pool.query(`SELECT * FROM cloud_voucher_items WHERE user_phone = $1 ORDER BY id ASC`, [userPhone]),
-        pool.query(`SELECT * FROM cloud_products WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
-        pool.query(`SELECT * FROM cloud_customers WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
-        pool.query(`SELECT name FROM cloud_product_groups WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
-        pool.query(`SELECT name FROM cloud_product_units WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
-        pool.query(`SELECT method, amount, date FROM cloud_payments WHERE user_phone = $1 ORDER BY method ASC`, [userPhone]),
-        pool.query(`SELECT * FROM cloud_suppliers WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
-        pool.query(`SELECT name, icon_name FROM cloud_expense_categories WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
-        pool.query(`SELECT * FROM cloud_expenses WHERE user_phone = $1 ORDER BY timestamp DESC`, [userPhone]),
-        pool.query(`SELECT * FROM cloud_stock_adjustments WHERE user_phone = $1 ORDER BY timestamp DESC`, [userPhone]),
-        pool.query(`SELECT entity_type, entity_key FROM cloud_deleted_entities WHERE user_phone = $1`, [userPhone])
-      ]);
-
-      const deletedMap = { product: [], voucher: [], customer: [], supplier: [], group: [], unit: [], payment: [], expense: [], expense_category: [] };
-      for (const row of deletedRes.rows) {
-        if (deletedMap[row.entity_type]) {
-          deletedMap[row.entity_type].push(row.entity_key);
-        }
+      const lastSyncTimeMs = parseLastSyncTimeMs(rawLastSyncTime);
+      const isDelta = lastSyncTimeMs > 0;
+      const cacheKey = `${userPhone}::${lastSyncTimeMs}`;
+      const nowCheck = Date.now();
+      const cached = pullResponseCache.get(cacheKey);
+      if (cached && (nowCheck - cached.createdAt) < PULL_CACHE_TTL_MS) {
+        return sendJson(res, 200, cached.payload);
       }
 
-      const userVouchers = vouchersRes.rows.map(mapVoucherRow);
-      const userItems = itemsRes.rows.map(it => ({
-        voucherId: it.voucher_id,
-        voucher_id: it.voucher_id,
-        productKey: it.product_key || '',
-        product_key: it.product_key || '',
-        productId: Number(it.product_id) || 0,
-        product_id: Number(it.product_id) || 0,
-        productName: it.product_name || '',
-        product_name: it.product_name || '',
-        quantity: Number(it.quantity) || 1,
-        purchasePrice: Number(it.purchase_price) || 0,
-        purchase_price: Number(it.purchase_price) || 0,
-        sellingPrice: Number(it.selling_price) || 0,
-        selling_price: Number(it.selling_price) || 0,
-        unitName: it.unit_name || '',
-        unit_name: it.unit_name || '',
-        conversionFactor: Math.max(1, Number(it.conversion_factor) || 1),
-        conversion_factor: Math.max(1, Number(it.conversion_factor) || 1)
-      }));
-      const userProducts = productsRes.rows.map(mapProductRow);
+      if (pullInFlightMap.has(cacheKey)) {
+        const sharedPayload = await pullInFlightMap.get(cacheKey);
+        return sendJson(res, 200, sharedPayload);
+      }
 
-      const userCustomers = customersRes.rows
-        .filter(c => !deletedMap.customer.includes(c.name) && !deletedMap.customer.includes(String(c.customer_id)))
-        .map(c => ({
-          id: Number(c.customer_id) || 0,
-          name: c.name,
-          phone: c.phone || '',
-          address: c.address || '',
-          note: c.note || ''
+      const workPromise = (async () => {
+        const startEpoch = getPullEpoch(userPhone);
+
+        await withTransaction(async (client) => {
+          await acquireVoucherSyncLock(client, userPhone);
+          await recalculateUserProductStock(client, userPhone);
+        });
+
+        const syncCursorMs = Math.max(1, Date.now() - 1);
+
+        let vouchersRes;
+        let itemsRes;
+        let productsRes;
+        let expensesRes;
+        let stockAdjRes;
+        if (isDelta) {
+          vouchersRes = await pool.query(
+            `SELECT * FROM cloud_vouchers WHERE user_phone = $1 AND updated_at > $2 ORDER BY timestamp DESC`,
+            [userPhone, lastSyncTimeMs]
+          );
+          const activeReceiptIds = vouchersRes.rows.filter(v => !v.is_deleted).map(v => v.receipt_no).filter(Boolean);
+          itemsRes = activeReceiptIds.length > 0
+            ? await pool.query(
+                `SELECT * FROM cloud_voucher_items WHERE user_phone = $1 AND voucher_id = ANY($2::text[]) ORDER BY id ASC`,
+                [userPhone, activeReceiptIds]
+              )
+            : { rows: [] };
+          productsRes = await pool.query(
+            `SELECT * FROM cloud_products WHERE user_phone = $1 AND updated_at > $2 ORDER BY name ASC`,
+            [userPhone, lastSyncTimeMs]
+          );
+          expensesRes = await pool.query(
+            `SELECT * FROM cloud_expenses WHERE user_phone = $1 AND updated_at > $2 ORDER BY timestamp DESC`,
+            [userPhone, lastSyncTimeMs]
+          );
+          stockAdjRes = await pool.query(
+            `SELECT * FROM cloud_stock_adjustments WHERE user_phone = $1 AND updated_at > $2 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC`,
+            [userPhone, lastSyncTimeMs]
+          );
+        } else {
+          const [vR, itR, pR, eR, sR] = await Promise.all([
+            pool.query(`SELECT * FROM cloud_vouchers WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC`, [userPhone]),
+            pool.query(
+              `SELECT vi.*
+               FROM cloud_voucher_items vi
+               INNER JOIN cloud_vouchers v
+                 ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
+               WHERE vi.user_phone = $1 AND COALESCE(v.is_deleted, FALSE) = FALSE
+               ORDER BY vi.id ASC`,
+              [userPhone]
+            ),
+            pool.query(`SELECT * FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY name ASC`, [userPhone]),
+            pool.query(`SELECT * FROM cloud_expenses WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC`, [userPhone]),
+            pool.query(`SELECT * FROM cloud_stock_adjustments WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY timestamp DESC`, [userPhone])
+          ]);
+          vouchersRes = vR;
+          itemsRes = itR;
+          productsRes = pR;
+          expensesRes = eR;
+          stockAdjRes = sR;
+        }
+
+        const [
+          customersRes,
+          groupsRes,
+          unitsRes,
+          paymentsRes,
+          suppliersRes,
+          expCatsRes,
+          deletedRes
+        ] = await Promise.all([
+          pool.query(`SELECT * FROM cloud_customers WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
+          pool.query(`SELECT name FROM cloud_product_groups WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
+          pool.query(`SELECT name FROM cloud_product_units WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
+          pool.query(`SELECT method, amount, date FROM cloud_payments WHERE user_phone = $1 ORDER BY method ASC`, [userPhone]),
+          pool.query(`SELECT * FROM cloud_suppliers WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
+          pool.query(`SELECT name, icon_name FROM cloud_expense_categories WHERE user_phone = $1 ORDER BY name ASC`, [userPhone]),
+          pool.query(`SELECT entity_type, entity_key, deleted_at FROM cloud_deleted_entities WHERE user_phone = $1`, [userPhone])
+        ]);
+
+        const fullDeletedMap = { product: [], voucher: [], customer: [], supplier: [], group: [], unit: [], payment: [], expense: [], expense_category: [] };
+        const deltaDeletedSets = {
+          product: new Set(),
+          voucher: new Set(),
+          customer: new Set(),
+          supplier: new Set(),
+          group: new Set(),
+          unit: new Set(),
+          payment: new Set(),
+          expense: new Set(),
+          expense_category: new Set()
+        };
+        for (const row of deletedRes.rows) {
+          if (fullDeletedMap[row.entity_type]) {
+            fullDeletedMap[row.entity_type].push(row.entity_key);
+          }
+          if (deltaDeletedSets[row.entity_type] && (!isDelta || (Number(row.deleted_at) || 0) > lastSyncTimeMs)) {
+            deltaDeletedSets[row.entity_type].add(row.entity_key);
+          }
+        }
+
+        const activeVoucherRows = [];
+        for (const v of vouchersRes.rows) {
+          if (v.is_deleted) {
+            if (v.receipt_no) deltaDeletedSets.voucher.add(v.receipt_no);
+          } else {
+            activeVoucherRows.push(v);
+          }
+        }
+
+        const activeProductRows = [];
+        for (const p of productsRes.rows) {
+          if (p.is_deleted) {
+            if (p.product_key) deltaDeletedSets.product.add(p.product_key);
+          } else {
+            activeProductRows.push(p);
+          }
+        }
+
+        const activeExpenseRows = [];
+        for (const e of expensesRes.rows) {
+          if (e.is_deleted) {
+            if (e.timestamp !== undefined && e.timestamp !== null) {
+              deltaDeletedSets.expense.add(String(e.timestamp));
+            }
+          } else {
+            activeExpenseRows.push(e);
+          }
+        }
+
+        const userVouchers = activeVoucherRows.map(mapVoucherRow);
+        const userItems = itemsRes.rows.map(it => ({
+          voucherId: it.voucher_id,
+          voucher_id: it.voucher_id,
+          productKey: it.product_key || '',
+          product_key: it.product_key || '',
+          productId: Number(it.product_id) || 0,
+          product_id: Number(it.product_id) || 0,
+          productName: it.product_name || '',
+          product_name: it.product_name || '',
+          quantity: Number(it.quantity) || 1,
+          purchasePrice: Number(it.purchase_price) || 0,
+          purchase_price: Number(it.purchase_price) || 0,
+          sellingPrice: Number(it.selling_price) || 0,
+          selling_price: Number(it.selling_price) || 0,
+          unitName: it.unit_name || '',
+          unit_name: it.unit_name || '',
+          conversionFactor: Math.max(1, Number(it.conversion_factor) || 1),
+          conversion_factor: Math.max(1, Number(it.conversion_factor) || 1)
+        }));
+        const userProducts = activeProductRows.map(mapProductRow);
+
+        const userCustomers = customersRes.rows
+          .filter(c => !fullDeletedMap.customer.includes(c.name) && !fullDeletedMap.customer.includes(String(c.customer_id)))
+          .map(c => ({
+            id: Number(c.customer_id) || 0,
+            name: c.name,
+            phone: c.phone || '',
+            address: c.address || '',
+            note: c.note || ''
+          }));
+
+        const userGroups = groupsRes.rows.map(r => r.name).filter(g => !fullDeletedMap.group.includes(g));
+        const userUnits = unitsRes.rows.map(r => r.name).filter(u => !fullDeletedMap.unit.includes(u));
+        const userPayments = paymentsRes.rows
+          .filter(p => !fullDeletedMap.payment.includes(p.method))
+          .map(p => ({ method: p.method, amount: Number(p.amount) || 0, date: Number(p.date) || 0 }));
+
+        const userSuppliers = suppliersRes.rows
+          .filter(s => !fullDeletedMap.supplier.includes(s.name) && !fullDeletedMap.supplier.includes(String(s.supplier_id)))
+          .map(s => ({
+            id: Number(s.supplier_id) || 0,
+            name: s.name,
+            phone: s.phone || '',
+            address: s.address || '',
+            note: s.note || ''
+          }));
+
+        const deletedExpCatSet = new Set(fullDeletedMap.expense_category.map(x => String(x).trim().toLowerCase()));
+        const userExpenseCategories = expCatsRes.rows
+          .filter(ec => !deletedExpCatSet.has(String(ec.name || '').trim().toLowerCase()))
+          .map(ec => ({
+            name: ec.name,
+            iconName: ec.icon_name || 'ShoppingCart'
+          }));
+
+        const deletedExpSet = new Set(fullDeletedMap.expense.map(x => String(x).trim()));
+        const userExpenses = activeExpenseRows
+          .filter(e => !deletedExpSet.has(String(e.timestamp)))
+          .map(e => ({
+            categoryName: e.category_name || '',
+            description: e.description || '',
+            amount: Number(e.amount) || 0,
+            paymentMethod: e.payment_method || 'CASH',
+            note: e.note || '',
+            timestamp: Number(e.timestamp) || 0,
+            dateString: e.date_string || '',
+            timeString: e.time_string || ''
+          }));
+
+        const userStockAdjustments = stockAdjRes.rows.map(sa => ({
+          productKey: sa.product_key || '',
+          product_key: sa.product_key || '',
+          productId: Number(sa.product_id) || 0,
+          productName: sa.product_name || '',
+          adjustmentType: sa.adjustment_type || 'STOCK_OUT',
+          reasonTitle: sa.reason_title || '',
+          description: sa.description || '',
+          quantity: Number(sa.quantity) || 0,
+          beforeQuantity: Number(sa.before_quantity) || 0,
+          afterQuantity: Number(sa.after_quantity) || 0,
+          timestamp: Number(sa.timestamp) || 0,
+          adjustedBy: sa.adjusted_by || ''
         }));
 
-      const userGroups = groupsRes.rows.map(r => r.name).filter(g => !deletedMap.group.includes(g));
-      const userUnits = unitsRes.rows.map(r => r.name).filter(u => !deletedMap.unit.includes(u));
-      const userPayments = paymentsRes.rows
-        .filter(p => !deletedMap.payment.includes(p.method))
-        .map(p => ({ method: p.method, amount: Number(p.amount) || 0, date: Number(p.date) || 0 }));
+        const payload = {
+          success: true,
+          userPhone,
+          serverTime: syncCursorMs,
+          isDelta,
+          vouchers: userVouchers,
+          voucherItems: userItems,
+          products: userProducts,
+          customers: userCustomers,
+          groups: userGroups,
+          units: userUnits,
+          payments: userPayments,
+          suppliers: userSuppliers,
+          expenseCategories: userExpenseCategories,
+          expenses: userExpenses,
+          stockAdjustments: userStockAdjustments,
+          deletedProducts: Array.from(deltaDeletedSets.product),
+          deletedVouchers: Array.from(deltaDeletedSets.voucher),
+          deletedCustomers: Array.from(deltaDeletedSets.customer),
+          deletedSuppliers: Array.from(deltaDeletedSets.supplier),
+          deletedGroups: Array.from(deltaDeletedSets.group),
+          deletedUnits: Array.from(deltaDeletedSets.unit),
+          deletedPayments: Array.from(deltaDeletedSets.payment),
+          deletedExpenseCategories: Array.from(deltaDeletedSets.expense_category),
+          deletedExpenses: Array.from(deltaDeletedSets.expense)
+        };
 
-      const userSuppliers = suppliersRes.rows
-        .filter(s => !deletedMap.supplier.includes(s.name) && !deletedMap.supplier.includes(String(s.supplier_id)))
-        .map(s => ({
-          id: Number(s.supplier_id) || 0,
-          name: s.name,
-          phone: s.phone || '',
-          address: s.address || '',
-          note: s.note || ''
-        }));
+        if (getPullEpoch(userPhone) === startEpoch) {
+          pullResponseCache.set(cacheKey, { createdAt: Date.now(), payload });
+        }
+        console.log(`[PULL PG${isDelta ? ' DELTA' : ' FULL'}] Pulled for ${userPhone} (since=${lastSyncTimeMs}): ${userVouchers.length} vouchers, ${userProducts.length} prods`);
+        return payload;
+      })();
 
-      const deletedExpCatSet = new Set(deletedMap.expense_category.map(x => String(x).trim().toLowerCase()));
-      const userExpenseCategories = expCatsRes.rows
-        .filter(ec => !deletedExpCatSet.has(String(ec.name || '').trim().toLowerCase()))
-        .map(ec => ({
-          name: ec.name,
-          iconName: ec.icon_name || 'ShoppingCart'
-        }));
-
-      const deletedExpSet = new Set(deletedMap.expense.map(x => String(x).trim()));
-      const userExpenses = expensesRes.rows
-        .filter(e => !deletedExpSet.has(String(e.timestamp)))
-        .map(e => ({
-          categoryName: e.category_name || '',
-          description: e.description || '',
-          amount: Number(e.amount) || 0,
-          paymentMethod: e.payment_method || 'CASH',
-          note: e.note || '',
-          timestamp: Number(e.timestamp) || 0,
-          dateString: e.date_string || '',
-          timeString: e.time_string || ''
-        }));
-
-      const userStockAdjustments = stockAdjRes.rows.map(sa => ({
-        productKey: sa.product_key || '',
-        product_key: sa.product_key || '',
-        productId: Number(sa.product_id) || 0,
-        productName: sa.product_name || '',
-        adjustmentType: sa.adjustment_type || 'STOCK_OUT',
-        reasonTitle: sa.reason_title || '',
-        description: sa.description || '',
-        quantity: Number(sa.quantity) || 0,
-        beforeQuantity: Number(sa.before_quantity) || 0,
-        afterQuantity: Number(sa.after_quantity) || 0,
-        timestamp: Number(sa.timestamp) || 0,
-        adjustedBy: sa.adjusted_by || ''
-      }));
-
-      console.log(`[PULL PG] Pulled direct from PostgreSQL for ${userPhone}: ${userVouchers.length} vouchers, ${userProducts.length} prods`);
-
-      return sendJson(res, 200, {
-        success: true,
-        userPhone,
-        vouchers: userVouchers,
-        voucherItems: userItems,
-        products: userProducts,
-        customers: userCustomers,
-        groups: userGroups,
-        units: userUnits,
-        payments: userPayments,
-        suppliers: userSuppliers,
-        expenseCategories: userExpenseCategories,
-        expenses: userExpenses,
-        stockAdjustments: userStockAdjustments,
-        deletedProducts: deletedMap.product,
-        deletedVouchers: deletedMap.voucher,
-        deletedCustomers: deletedMap.customer,
-        deletedSuppliers: deletedMap.supplier,
-        deletedGroups: deletedMap.group,
-        deletedUnits: deletedMap.unit,
-        deletedPayments: deletedMap.payment,
-        deletedExpenseCategories: deletedMap.expense_category,
-        deletedExpenses: deletedMap.expense
-      });
+      pullInFlightMap.set(cacheKey, workPromise);
+      try {
+        const payload = await workPromise;
+        return sendJson(res, 200, payload);
+      } finally {
+        if (pullInFlightMap.get(cacheKey) === workPromise) {
+          pullInFlightMap.delete(cacheKey);
+        }
+      }
     }
 
     // 10. Sync Status (GET /api/sync/status)
@@ -9115,13 +9449,13 @@ const server = http.createServer(async (req, res) => {
              COUNT(*) FILTER (WHERE is_purchase = FALSE)::int AS sales_count,
              COUNT(*) FILTER (WHERE is_purchase = TRUE)::int AS purchases_count,
              COUNT(*) FILTER (WHERE balance_amount > 0)::int AS debts_count
-           FROM cloud_vouchers WHERE user_phone = $1`,
+           FROM cloud_vouchers WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`,
           [userPhone]
         ),
-        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_products WHERE user_phone = $1`, [userPhone]),
+        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_products WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`, [userPhone]),
         pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_customers WHERE user_phone = $1`, [userPhone]),
         pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_suppliers WHERE user_phone = $1`, [userPhone]),
-        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_expenses WHERE user_phone = $1`, [userPhone])
+        pool.query(`SELECT COUNT(*)::int AS cnt FROM cloud_expenses WHERE user_phone = $1 AND COALESCE(is_deleted, FALSE) = FALSE`, [userPhone])
       ]);
 
       const vr = vStats.rows[0] || {};
