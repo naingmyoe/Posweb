@@ -825,23 +825,21 @@ async function recalculateUserProductStock(dbClient, userPhone) {
 
   if (products.length === 0) return;
 
-  const [itemsRes, deletedRes] = await Promise.all([
-    dbClient.query(
-      `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
-              COALESCE(vi.conversion_factor, 1) AS conversion_factor,
-              COALESCE(v.is_completed, TRUE) AS is_completed,
-              COALESCE(v.is_purchase, FALSE) AS is_purchase
-       FROM cloud_voucher_items vi
-       LEFT JOIN cloud_vouchers v
-         ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
-       WHERE vi.user_phone = $1`,
-      [userPhone]
-    ),
-    dbClient.query(
-      `SELECT entity_key FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'product'`,
-      [userPhone]
-    )
-  ]);
+  const itemsRes = await dbClient.query(
+    `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
+            COALESCE(vi.conversion_factor, 1) AS conversion_factor,
+            COALESCE(v.is_completed, TRUE) AS is_completed,
+            COALESCE(v.is_purchase, FALSE) AS is_purchase
+     FROM cloud_voucher_items vi
+     LEFT JOIN cloud_vouchers v
+       ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
+     WHERE vi.user_phone = $1`,
+    [userPhone]
+  );
+  const deletedRes = await dbClient.query(
+    `SELECT entity_key FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'product'`,
+    [userPhone]
+  );
 
   const items = itemsRes.rows;
   const deletedKeys = new Set(deletedRes.rows.map(r => normalizeProductNameKey(r.entity_key)).filter(Boolean));
@@ -932,27 +930,25 @@ async function getProductTransactionDeltas(dbClient, userPhone, productId, produ
   const pId = productId !== undefined && productId !== null && Number(productId) > 0 ? String(productId) : null;
   const pName = productName ? normalizeProductNameKey(productName) : null;
 
-  const [productsRes, itemsRes, deletedRes] = await Promise.all([
-    dbClient.query(
-      `SELECT product_key, product_id, name FROM cloud_products WHERE user_phone = $1`,
-      [userPhone]
-    ),
-    dbClient.query(
-      `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
-              COALESCE(vi.conversion_factor, 1) AS conversion_factor,
-              COALESCE(v.is_completed, TRUE) AS is_completed,
-              COALESCE(v.is_purchase, FALSE) AS is_purchase
-       FROM cloud_voucher_items vi
-       LEFT JOIN cloud_vouchers v
-         ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
-       WHERE vi.user_phone = $1`,
-      [userPhone]
-    ),
-    dbClient.query(
-      `SELECT entity_key FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'product'`,
-      [userPhone]
-    )
-  ]);
+  const productsRes = await dbClient.query(
+    `SELECT product_key, product_id, name FROM cloud_products WHERE user_phone = $1`,
+    [userPhone]
+  );
+  const itemsRes = await dbClient.query(
+    `SELECT vi.product_key, vi.product_id, vi.product_name, vi.quantity,
+            COALESCE(vi.conversion_factor, 1) AS conversion_factor,
+            COALESCE(v.is_completed, TRUE) AS is_completed,
+            COALESCE(v.is_purchase, FALSE) AS is_purchase
+     FROM cloud_voucher_items vi
+     LEFT JOIN cloud_vouchers v
+       ON v.user_phone = vi.user_phone AND v.receipt_no = vi.voucher_id
+     WHERE vi.user_phone = $1`,
+    [userPhone]
+  );
+  const deletedRes = await dbClient.query(
+    `SELECT entity_key FROM cloud_deleted_entities WHERE user_phone = $1 AND entity_type = 'product'`,
+    [userPhone]
+  );
 
   const targetKey = pKey || `__target_${pId || ''}_${pName || ''}`;
   const productByKey = {};
